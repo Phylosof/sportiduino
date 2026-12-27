@@ -29,6 +29,10 @@ ifdef debug
 	CXXFLAGS += -DDEBUG
 endif
 
+ifdef burenko
+	CXXFLAGS += -DV_BURENKO_STATION
+endif
+
 ifdef buzzfreq
 	CXXFLAGS += -DBUZZER_FREQUENCY=$(buzzfreq)
 endif

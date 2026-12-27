@@ -12,6 +12,22 @@
 //#define DEBUG
 // You can also set debug mode by running "make debug=1 ..."
 
+// Uncomment for the station by V. Burenko: it's like PCB v1, but it has other pins, reed switch
+// connected to the supply voltage and battery voltage measurement circuit
+//#define V_BURENKO_STATION
+// You can also run "make burenko=1 ..."
+
+// Uncomment for PCB v2 with changed pins, I2C EEPROM and reed switch
+//#define PCB_V2_CUSTOM_PINS
+
+#ifdef V_BURENKO_STATION
+    #undef HW_VERS
+    #define HW_VERS     1
+#elif defined(PCB_V2_CUSTOM_PINS)
+    #undef HW_VERS
+    #define HW_VERS     2
+#endif
+
 // Set PCB version by running "make pcbv=3 ..."
 #ifndef HW_VERS
     // or change here
@@ -20,7 +36,7 @@
 #define FW_MAJOR_VERS   12
 // If FW_MINOR_VERS more than MAX_FW_MINOR_VERS this is beta version HW_VERS.FW_MAJOR_VERS.0-beta.X
 // where X = (FW_MINOR_VERS - MAX_FW_MINOR_VERS)
-#define FW_MINOR_VERS   (MAX_FW_MINOR_VERS + 2)
+#define FW_MINOR_VERS   (MAX_FW_MINOR_VERS + 3)
 
 // If PCB has reed switch and you don't want RC522 powered every 25 secs uncomment option bellow 
 //#define NO_POLL_CARDS_IN_SLEEP_MODE
@@ -34,11 +50,25 @@
 // It works only with battery voltage measurement circuit. Comment line below to turn it off
 #define SHOW_BATTERY_VOLTAGE
 
+// Time to keep LED on before measurement of battery voltage at power-up and wake-up (milliseconds)
+#define BATTERY_LOAD_TIME 1500
+
+// Uncomment to turn on the buzzer too during this time
+//#define BATTERY_LOAD_WITH_BUZZER
+
 // Correction of measured battery voltage in mV, it depends on the MCU reference voltage.
 // Set it to (multimeter value - station value with zero correction)
 #ifndef BATTERY_VOLTAGE_CORRECTION
     #define BATTERY_VOLTAGE_CORRECTION (-150)
 #endif
+
+// Wake up and stay in active mode by the reed switch.
+// Comment line below to only poll a card once, when the magnet is brought in sleep mode
+#define WAKE_UP_BY_REED_SWITCH
+
+// Uncomment to supply DS3231 only from its VBAT pin, it's always so for the station by V. Burenko.
+// Attention! On PCB v3 it's possible only if jumper JP1 connects I2C pull-up resistors to +3V3
+//#define DS3231_VBAT_ONLY
 
 //-------------------------------------------------------------------
 // HARDWARE
@@ -52,7 +82,11 @@
 #define BUZ           3
 #define LED           4
 
-#define RC522_RST     9
+#ifdef PCB_V2_CUSTOM_PINS
+    #define RC522_RST     8
+#else
+    #define RC522_RST     9
+#endif
 #define RC522_SS      10
 
 #define UART_RX       0
@@ -64,7 +98,34 @@
 // If you added battery voltage measurement circuit, reed switch or I2C EEPROM to your PCB v1 or v2
 // you only need define appropriate pins like for PCB v3
 
-#if HW_VERS == 1
+#if defined(V_BURENKO_STATION)
+    #define DS3231_VCC     5
+    #define DS3231_RST     A2
+    #define RC522_IRQ      A3
+
+    #define ADC_IN         A0
+    #define ADC_ENABLE     A1
+
+    //#define I2C_EEPROM_VCC pin_number
+    #define REED_SWITCH    7
+
+    #ifndef DS3231_VBAT_ONLY
+        #define DS3231_VBAT_ONLY
+    #endif
+#elif defined(PCB_V2_CUSTOM_PINS)
+    #define DS3231_VCC     A3
+    #define DS3231_IRQ     A2
+    #define DS3231_32K     5 // not used, reserved for future
+    #define DS3231_RST     2
+
+    #define RC522_IRQ      9
+
+    #define ADC_IN         A0
+    #define ADC_ENABLE     A1
+
+    #define I2C_EEPROM_VCC 6
+    #define REED_SWITCH    7
+#elif HW_VERS == 1
     #define DS3231_VCC     5
     #define DS3231_RST     A0
     #define RC522_IRQ      6
@@ -107,14 +168,20 @@
     #error Unknown HW_VERS
 #endif
 
+#ifdef DS3231_VBAT_ONLY
+    #define DS3231_VCC_ON  LOW
+#else
+    #define DS3231_VCC_ON  HIGH
+#endif
+
 //-------------------------------------------------------------------
 
 struct __attribute__((packed)) Configuration {
     uint8_t stationNumber;
 // Active Mode duration
 //    (xxx) - 2^(bit2:bit0) hours in Active Mode (1 - 32 hours)
-//    (110) - always be in Active Mode (check card in 0.25 second period)
-//    (111) - always be in Wait Mode (check card in 1 second period)
+//    (110) - always be in Active Mode (check card in 0.5 second period)
+//    (111) - always be in Wait Mode (check card in 2 second period)
     uint8_t activeModeDuration: 3;
     uint8_t checkNoPunchesBeforeStart: 1; // Check no punches on a participant card at start station
     uint8_t checkCardInitTime: 1; // Check init time of a participant card
@@ -147,9 +214,9 @@ const uint16_t I2C_EEPROM_MEMORY_SIZE = (uint16_t)32*1024;  // bytes
 const uint16_t MAX_LOG_RECORDS = I2C_EEPROM_MEMORY_SIZE/LOG_RECORD_SIZE;
 
 // Poll time in active mode (milliseconds)
-#define MODE_ACTIVE_CARD_CHECK_PERIOD     250
+#define MODE_ACTIVE_CARD_CHECK_PERIOD     500
 // Poll time in wait mode (milliseconds)
-#define MODE_WAIT_CARD_CHECK_PERIOD       1000
+#define MODE_WAIT_CARD_CHECK_PERIOD       2000
 // Poll time in sleep mode (milliseconds)
 #define MODE_SLEEP_CARD_CHECK_PERIOD      25000
 
@@ -342,7 +409,13 @@ void setup() {
     pinMode(BUZ, OUTPUT);
     pinMode(RC522_RST, OUTPUT);
     pinMode(RC522_SS, OUTPUT);
+#ifdef V_BURENKO_STATION
+    // This pin is kept low on this station
+    pinMode(RC522_IRQ, OUTPUT);
+    digitalWrite(RC522_IRQ, LOW);
+#else
     pinMode(RC522_IRQ, INPUT_PULLUP);
+#endif
     pinMode(DS3231_VCC, OUTPUT);
 #ifdef DS3231_IRQ
     pinMode(DS3231_IRQ, INPUT);
@@ -351,14 +424,22 @@ void setup() {
     pinMode(DS3231_32K, INPUT_PULLUP);
 #endif
 #ifdef REED_SWITCH
+#ifdef V_BURENKO_STATION
+    // Reed switch is connected to the supply voltage and pulled down by hardware
+    pinMode(REED_SWITCH, INPUT);
+#else
     pinMode(REED_SWITCH, INPUT_PULLUP);
+#endif
 #endif
 #if defined(ADC_IN) && defined(ADC_ENABLE)
     pinMode(ADC_IN, INPUT);
     pinMode(ADC_ENABLE, INPUT);
 #endif
 
-#if HW_VERS > 1
+#ifdef V_BURENKO_STATION
+    pinMode(DS3231_RST, OUTPUT);
+    digitalWrite(DS3231_RST, LOW);
+#elif HW_VERS > 1
     pinMode(DS3231_RST, INPUT); // if set as pull_up it takes additional supply current
 #else
     // not connected in v1
@@ -368,7 +449,7 @@ void setup() {
     digitalWrite(LED, LOW);
     digitalWrite(BUZ, LOW);
     digitalWrite(RC522_RST, LOW);
-    digitalWrite(DS3231_VCC, HIGH);
+    digitalWrite(DS3231_VCC, DS3231_VCC_ON);
     delay(5);
     // initialize I2C
     Wire.begin();
@@ -380,11 +461,11 @@ void setup() {
 
 #ifdef DS3231_IRQ
     // Config DS3231 interrupts
-    attachPCINT(digitalPinToPCINT(DS3231_IRQ), rtcAlarmIrq, FALLING);
+    attachPCINT(digitalPinToPCINT(DS3231_IRQ), rtcAlarmIrq, CHANGE);
 #endif
     
 #ifdef REED_SWITCH
-    attachPCINT(digitalPinToPCINT(REED_SWITCH), reedSwitchIrq, FALLING);
+    attachPCINT(digitalPinToPCINT(REED_SWITCH), reedSwitchIrq, CHANGE);
     disablePCINT(digitalPinToPCINT(REED_SWITCH));
 #endif
 
@@ -449,6 +530,13 @@ void loop() {
         // if HV version is 1 or RTC alarm didn't occur
         wakeupIfNeed();
     }
+
+#if defined(REED_SWITCH) && defined(WAKE_UP_BY_REED_SWITCH)
+    // The interrupt is enabled only in sleep mode
+    if(reedSwitchFlag) {
+        setModeIfAllowed(MODE_ACTIVE);
+    }
+#endif
 
     processRfid();
 
@@ -631,7 +719,7 @@ void sleep(uint16_t ms) {
     // no need this interrupt anymore
     detachPCINT(digitalPinToPCINT(UART_RX));
     // Resolve issue #61
-    digitalWrite(DS3231_VCC, HIGH);
+    digitalWrite(DS3231_VCC, DS3231_VCC_ON);
     serialWakeupFlag = 0;
     serialProto.begin();
     Wire.begin();
@@ -814,9 +902,16 @@ uint16_t measureBatteryVoltage(bool silent) {
     } else {
         // Turn on led to increase current
         digitalWrite(LED, HIGH);
+#ifdef BATTERY_LOAD_WITH_BUZZER
+        if(BUZZER_FREQUENCY > 0) {
+            tone(BUZ, BUZZER_FREQUENCY);
+        } else {
+            digitalWrite(BUZ, HIGH);
+        }
+#endif
 
         Watchdog.reset();
-        delay(3000);
+        delay(BATTERY_LOAD_TIME);
     }
 
     DEBUG_PRINTLN(F("measure"));
@@ -833,6 +928,10 @@ uint16_t measureBatteryVoltage(bool silent) {
 
     if (!silent) {
         digitalWrite(LED, LOW);
+#ifdef BATTERY_LOAD_WITH_BUZZER
+        noTone(BUZ);
+        digitalWrite(BUZ, LOW);
+#endif
     }
     DEBUG_PRINT(F("value: "));
     DEBUG_PRINTLN(value);
