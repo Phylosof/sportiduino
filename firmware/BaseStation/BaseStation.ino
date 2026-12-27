@@ -20,7 +20,7 @@
 #define FW_MAJOR_VERS   12
 // If FW_MINOR_VERS more than MAX_FW_MINOR_VERS this is beta version HW_VERS.FW_MAJOR_VERS.0-beta.X
 // where X = (FW_MINOR_VERS - MAX_FW_MINOR_VERS)
-#define FW_MINOR_VERS   (MAX_FW_MINOR_VERS + 1)
+#define FW_MINOR_VERS   (MAX_FW_MINOR_VERS + 2)
 
 // If PCB has reed switch and you don't want RC522 powered every 25 secs uncomment option bellow 
 //#define NO_POLL_CARDS_IN_SLEEP_MODE
@@ -29,6 +29,16 @@
 // Uncomment for BS check battery every 10 min in Sleep Mode and beep SOS if voltage < 3.3V
 //#define CHECK_BATTERY_IN_SLEEP
 // You can also run "make check_battery=1 ..."
+
+// Blink battery voltage at power-up and wake-up instead of the long beep: volts, pause, tenths of a volt.
+// It works only with battery voltage measurement circuit. Comment line below to turn it off
+#define SHOW_BATTERY_VOLTAGE
+
+// Correction of measured battery voltage in mV, it depends on the MCU reference voltage.
+// Set it to (multimeter value - station value with zero correction)
+#ifndef BATTERY_VOLTAGE_CORRECTION
+    #define BATTERY_VOLTAGE_CORRECTION (-150)
+#endif
 
 //-------------------------------------------------------------------
 // HARDWARE
@@ -301,6 +311,7 @@ void processRfid();
 uint16_t measureBatteryVoltage(bool silent = false);
 uint8_t batteryVoltageToByte(uint16_t voltage);
 bool checkBattery(bool beepEnabled = false);
+void blinkVoltage(uint16_t voltage);
 void checkRtc();
 void processCard();
 void processPhone();
@@ -829,7 +840,8 @@ uint16_t measureBatteryVoltage(bool silent) {
     const uint32_t R_HIGH = 270000; // ohm
     const uint32_t R_LOW = 68000; // ohm
     const uint32_t k = 1100*(R_HIGH + R_LOW)/R_LOW;
-    return value*k/1023;
+    const int32_t voltage = (int32_t)(value*k/1023) + BATTERY_VOLTAGE_CORRECTION;
+    return voltage > 0 ? voltage : 0;
 }
 #endif
 
@@ -879,6 +891,27 @@ uint8_t batteryVoltageToByte(uint16_t voltage) {
     return voltage/20;
 }
 
+void blinkLed(uint8_t n) {
+    for(uint8_t i = 0; i < n; ++i) {
+        Watchdog.reset();
+        digitalWrite(LED, HIGH);
+        delay(200);
+        digitalWrite(LED, LOW);
+        delay(200);
+    }
+}
+
+// For example, 3.8 V is 3 blinks, pause, 8 blinks
+void blinkVoltage(uint16_t voltage) {
+    Watchdog.reset();
+    delay(750);
+    blinkLed(voltage/1000);
+    Watchdog.reset();
+    delay(750);
+    blinkLed(voltage%1000/100);
+    Watchdog.reset();
+}
+
 bool checkBattery(bool beepEnabled) {
 #if defined(ADC_IN) && defined(ADC_ENABLE)
     uint16_t voltage = measureBatteryVoltage(not beepEnabled);
@@ -893,7 +926,11 @@ bool checkBattery(bool beepEnabled) {
 
     if(voltage > minVoltage) {
         if(beepEnabled) {
+#if defined(SHOW_BATTERY_VOLTAGE) && defined(ADC_IN) && defined(ADC_ENABLE)
+            blinkVoltage(voltage);
+#else
             beepBatteryOk();
+#endif
         }
         return true;
     }
