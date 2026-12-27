@@ -5,6 +5,8 @@
 #include <Adafruit_SleepyDog.h>
 #include <PinChangeInterrupt.h>
 #include <sportiduino.h>
+#include <isodep.h>
+#include <avr/boot.h>
 
 // Uncomment line below to compile in DEBUG mode
 //#define DEBUG
@@ -15,10 +17,10 @@
     // or change here
     #define HW_VERS     3
 #endif
-#define FW_MAJOR_VERS   11
+#define FW_MAJOR_VERS   12
 // If FW_MINOR_VERS more than MAX_FW_MINOR_VERS this is beta version HW_VERS.FW_MAJOR_VERS.0-beta.X
 // where X = (FW_MINOR_VERS - MAX_FW_MINOR_VERS)
-#define FW_MINOR_VERS   1
+#define FW_MINOR_VERS   (MAX_FW_MINOR_VERS + 1)
 
 // If PCB has reed switch and you don't want RC522 powered every 25 secs uncomment option bellow 
 //#define NO_POLL_CARDS_IN_SLEEP_MODE
@@ -174,6 +176,28 @@ const uint32_t AUTOSLEEP_TIME = 48UL*3600*1000;
 #define SERIAL_ERROR_SIZE           0x03
 #define SERIAL_ERROR_PWD            0x04
 
+// Commands from a phone without master cards.
+// The phone emulates a card (Android HCE), the station selects the application and asks what to do
+#define PHONE_PROTO_VERSION         1
+
+#define PHONE_CLA                   0x80
+#define PHONE_INS_GET_COMMAND       0x10
+#define PHONE_INS_RESULT            0x20
+#define PHONE_INS_LOG               0x30
+
+#define PHONE_OK                    0x00
+#define PHONE_ERROR_PWD             0x01
+#define PHONE_ERROR_UNKNOWN_COMMAND 0x02
+#define PHONE_ERROR_RTC             0x03
+#define PHONE_ERROR_NO_LOG          0x04
+#define PHONE_ERROR_PARAM           0x05
+
+#define PHONE_LOG_RECORD_SIZE       6  // card number (2 bytes) and timestamp (4 bytes)
+#define PHONE_LOG_RECORDS_IN_APDU   9
+
+// F0 "SPORTIDUINO" 01
+const uint8_t PHONE_APP_ID[] PROGMEM = {0xF0, 'S', 'P', 'O', 'R', 'T', 'I', 'D', 'U', 'I', 'N', 'O', 0x01};
+
 //--------------------------------------------------------------------
 // VARIABLES  
 
@@ -276,6 +300,7 @@ uint8_t batteryVoltageToByte(uint16_t voltage);
 bool checkBattery(bool beepEnabled = false);
 void checkRtc();
 void processCard();
+void processPhone();
 void processMasterCard(uint8_t pageInitData[]);
 void processTimeMasterCard(byte *data);
 void processStationMasterCard(byte *data);
@@ -648,7 +673,7 @@ void i2cEepromInit() {
     delay(100);
 }
 
-void i2cEepromEraseRecord(uint8_t address) {
+void i2cEepromEraseRecord(uint16_t address) {
     Wire.beginTransmission(I2C_EEPROM_ADDRESS);
     Wire.write(address >> 8);
     Wire.write(address & 0xff);
@@ -679,6 +704,9 @@ void i2cEepromWritePunch(uint16_t cardNum) {
     }
     Wire.endTransmission();
     logNextRecordAddress = recordAddress + LOG_RECORD_SIZE;
+    if(logNextRecordAddress > I2C_EEPROM_MEMORY_SIZE - LOG_RECORD_SIZE) {
+        logNextRecordAddress = 0;
+    }
     delay(5);
     i2cEepromEraseRecord(logNextRecordAddress);
 
@@ -915,6 +943,10 @@ void processRfid() {
 }
     
 void processCard() {
+    if(rfid.isIsoDepDetected()) {
+        processPhone();
+        return;
+    }
     if(!rfid.isNewCardDetected()) {
         return;
     }
@@ -1233,6 +1265,304 @@ void processStateMasterCard() {
         beepMasterCardError();
     }
     digitalWrite(LED, LOW);
+}
+
+//--------------------------------------------------------------------
+// PHONE
+
+enum class PhoneStatus : uint8_t {
+    OK,
+    LINK_ERROR,
+    REFUSED
+};
+
+struct PhoneLink {
+    IsoDep isoDep;
+    uint8_t apdu[IsoDep::MAX_APDU_SIZE];
+    uint8_t response[24];
+    uint8_t responseSize;
+
+    PhoneLink() : isoDep(rfid.getReader()) {}
+
+    uint8_t *data() { return apdu + 5; }
+
+    // Sends the APDU with a status check. The status isn't included in the response
+    PhoneStatus transmit(uint8_t apduSize) {
+        Watchdog.reset();
+        responseSize = sizeof(response);
+        if(isoDep.exchange(apdu, apduSize, response, &responseSize) != IsoDep::OK || responseSize < 2) {
+            return PhoneStatus::LINK_ERROR;
+        }
+        responseSize -= 2;
+        if(response[responseSize] != 0x90 || response[responseSize + 1] != 0x00) {
+            return PhoneStatus::REFUSED;
+        }
+        return PhoneStatus::OK;
+    }
+
+    // Opens our application on the phone. It uses a separate buffer to keep data prepared for sending
+    bool open() {
+        if(isoDep.activate() != IsoDep::OK) {
+            return false;
+        }
+        const uint8_t idSize = sizeof(PHONE_APP_ID);
+        uint8_t select[5 + idSize + 1] = {0x00, 0xA4, 0x04, 0x00, idSize};
+        memcpy_P(select + 5, PHONE_APP_ID, idSize);
+        Watchdog.reset();
+        responseSize = sizeof(response);
+        return isoDep.exchange(select, sizeof(select), response, &responseSize) == IsoDep::OK
+            && responseSize == 3
+            && response[0] == PHONE_PROTO_VERSION
+            && response[1] == 0x90;
+    }
+
+    bool reconnect() {
+        for(uint8_t i = 0; i < 5; ++i) {
+            Watchdog.reset();
+            rfid.end();
+            delay(50);
+            rfid.begin(config.antennaGain);
+            if(rfid.isIsoDepDetected() && open()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Sends the command with data prepared in data(). Reconnects if the link is lost
+    PhoneStatus send(uint8_t ins, uint8_t p1, uint8_t p2, uint8_t dataSize) {
+        apdu[0] = PHONE_CLA;
+        apdu[1] = ins;
+        apdu[2] = p1;
+        apdu[3] = p2;
+        apdu[4] = dataSize;
+        PhoneStatus status = transmit(5 + dataSize);
+        for(uint8_t i = 0; i < 2 && status == PhoneStatus::LINK_ERROR; ++i) {
+            if(!reconnect()) {
+                break;
+            }
+            status = transmit(5 + dataSize);
+        }
+        return status;
+    }
+};
+
+// Factory data of the microcontroller. It lets the phone tell one station from another
+uint32_t getStationId() {
+    uint32_t hash = 2166136261UL;
+    for(uint8_t i = 0x0E; i <= 0x17; ++i) {
+        hash = (hash ^ boot_signature_byte_get(i))*16777619UL;
+    }
+    return hash;
+}
+
+uint8_t getBatteryByte(bool *rfidRestarted) {
+#if defined(ADC_IN) && defined(ADC_ENABLE)
+    // Disable RFID to prevent bad impact on measurements
+    rfid.end();
+    *rfidRestarted = true;
+    return batteryVoltageToByte(measureBatteryVoltage(true));
+#else
+    return checkBattery(false);
+#endif
+}
+
+#ifdef USE_I2C_EEPROM
+// Sends log records from new to old. The phone can ask to continue from an address after losing the link
+bool sendLogToPhone(PhoneLink *phone, uint16_t address) {
+    digitalWrite(LED, HIGH);
+    bool result = true;
+    bool finished = false;
+    uint16_t recordsLeft = MAX_LOG_RECORDS;
+    while(result && !finished) {
+        uint8_t *data = phone->data();
+        uint8_t n = 0;
+
+        Watchdog.reset();
+        pinMode(I2C_EEPROM_VCC, OUTPUT);
+        digitalWrite(I2C_EEPROM_VCC, HIGH);
+        delay(1);
+        while(n < PHONE_LOG_RECORDS_IN_APDU) {
+            if(recordsLeft == 0) {
+                finished = true;
+                break;
+            }
+            --recordsLeft;
+            if(recordsLeft % 64 == 0) {
+                Watchdog.reset();
+            }
+            if(address == 0) {
+                address = I2C_EEPROM_MEMORY_SIZE;
+            }
+            address -= LOG_RECORD_SIZE;
+            uint16_t cardNum = 0;
+            uint32_t timestamp = 0;
+            if(!i2cEepromReadRecord(address, &cardNum, &timestamp)) {
+                result = false;
+                break;
+            }
+            if(cardNum == 0) {
+                finished = true;
+                break;
+            }
+            if(cardNum == 0xffff && timestamp == 0xffffffff) {
+                // No punch
+                continue;
+            }
+            data[0] = cardNum >> 8;
+            data[1] = cardNum & 0xff;
+            uint32ToByteArray(timestamp, data + 2);
+            data += PHONE_LOG_RECORD_SIZE;
+            ++n;
+        }
+        digitalWrite(I2C_EEPROM_VCC, LOW);
+
+        if(n > 0) {
+            result &= phone->send(PHONE_INS_LOG, address >> 8, address & 0xff, n*PHONE_LOG_RECORD_SIZE) == PhoneStatus::OK;
+        }
+    }
+    digitalWrite(LED, LOW);
+    return result;
+}
+#endif
+
+void processPhone() {
+    PhoneLink phone;
+
+    // It may be a phone without our application or a bank card
+    if(!phone.open()) {
+        return;
+    }
+
+    uint8_t *data = phone.data();
+    data[0] = HW_VERS;
+    data[1] = FW_MAJOR_VERS;
+    data[2] = FW_MINOR_VERS;
+    data[3] = config.stationNumber;
+    uint32ToByteArray(getStationId(), data + 4);
+    if(phone.send(PHONE_INS_GET_COMMAND, 0, 0, 8) != PhoneStatus::OK) {
+        return;
+    }
+    // Response is the command ID and 4 pages of a master card
+    if(phone.responseSize != 17 || phone.response[3] != MASTER_CARD_SIGN) {
+        // Nothing to do
+        phone.isoDep.deselect();
+        return;
+    }
+    const uint8_t commandId = phone.response[0];
+    byte command[16];
+    memcpy(command, phone.response + 1, sizeof(command));
+    const uint8_t type = command[1];
+
+    uint8_t status = PHONE_OK;
+    uint8_t batteryByte = 0;
+    bool reconnectNeeded = false;
+
+    if(memcmp(config.password, command + 4, sizeof(config.password)) != 0) {
+        status = PHONE_ERROR_PWD;
+    } else {
+        switch(type) {
+            case MASTER_CARD_SET_TIME:
+                // The time comes in some milliseconds
+                Watchdog.reset();
+                delay(command[15]*5);
+                // Note: time is UTC
+                setTime(command[9] + 2000, command[8], command[10], command[12], command[13], command[14]);
+                break;
+            case MASTER_CARD_SET_NUMBER:
+                if(command[8] == 0) {
+                    status = PHONE_ERROR_PARAM;
+                } else if(config.stationNumber != command[8]) {
+                    setStationNum(command[8]);
+                    storeConfig();
+                }
+                break;
+            case MASTER_CARD_SLEEP:
+                setMode(MODE_SLEEP);
+                setWakeupTime(command[9] + 2000, command[8], command[10], command[12], command[13], command[14]);
+                break;
+            case MASTER_CARD_READ_BACKUP:
+#ifdef USE_I2C_EEPROM
+                if(!sendLogToPhone(&phone, command[8] ? ((uint16_t)command[9] << 8) | command[10] : logNextRecordAddress)) {
+                    // The phone will ask to continue on the next connection
+                    beepMasterCardError();
+                    return;
+                }
+#else
+                status = PHONE_ERROR_NO_LOG;
+#endif
+                break;
+            case MASTER_CARD_CONFIG:
+                setNewConfig((Configuration*)&command[8]);
+                break;
+            case MASTER_CARD_PASSWORD:
+                memcpy(config.password, command + 8, sizeof(config.password));
+                storeConfig();
+                break;
+            case MASTER_CARD_STATE:
+                digitalWrite(LED, HIGH);
+                batteryByte = getBatteryByte(&reconnectNeeded);
+                break;
+            case MASTER_CARD_AUTH_PASSWORD:
+                memcpy(ntagAuthPassword, command + 8, sizeof(ntagAuthPassword));
+                rfid.setAuthPassword(ntagAuthPassword);
+                storeAuthPassword();
+                break;
+            default:
+                status = PHONE_ERROR_UNKNOWN_COMMAND;
+                break;
+        }
+    }
+
+    // Report the same data as in a State master card
+    if(!DS3231_get(&t) && status == PHONE_OK && type == MASTER_CARD_SET_TIME) {
+        status = PHONE_ERROR_RTC;
+    }
+    uint8_t dataSize = 0;
+    if(status == PHONE_OK) {
+        memset(data, 0, 20);
+        data[0] = HW_VERS;
+        data[1] = FW_MAJOR_VERS;
+        data[2] = FW_MINOR_VERS;
+        memcpy(data + 4, &config, 3);  // without password
+        data[8] = batteryByte;
+        data[9] = mode;
+        uint32ToByteArray(t.unixtime, data + 12);
+        uint32ToByteArray(alarmTimestamp, data + 16);
+        dataSize = 20;
+    }
+    if(!reconnectNeeded || phone.reconnect()) {
+        if(phone.send(PHONE_INS_RESULT, commandId, status, dataSize) == PhoneStatus::OK) {
+            phone.isoDep.deselect();
+        }
+    }
+    digitalWrite(LED, LOW);
+    // Don't disturb the phone while beeping
+    rfid.end();
+
+    if(status == PHONE_ERROR_PWD) {
+        beepPassError();
+        return;
+    }
+    if(status != PHONE_OK) {
+        beepMasterCardError();
+        return;
+    }
+    switch(type) {
+        case MASTER_CARD_SET_TIME:
+            beepMasterCardTimeOk();
+            break;
+        case MASTER_CARD_SLEEP:
+            beepMasterCardSleepOk();
+            break;
+        default:
+            beepMasterCardOk();
+            break;
+    }
+    // Don't change mode for the same commands as for master cards
+    if(type != MASTER_CARD_STATE && type != MASTER_CARD_SLEEP) {
+        setModeIfAllowed(MODE_ACTIVE);
+    }
 }
 
 void processParticipantCard(uint16_t cardNum) {

@@ -33,6 +33,8 @@ void Rfid::begin(uint8_t newAntennaGain) {
         antennaGain = newAntennaGain;
     }
     cardType = CardType::UNKNOWN;
+    isoDepDetected = false;
+    powered = true;
     authenticated = false;
 
     SPI.begin();
@@ -78,11 +80,18 @@ void Rfid::begin(uint8_t newAntennaGain) {
         }
         default:
             cardType = CardType::UNKNOWN;
+            isoDepDetected = mfrc522.uid.sak & 0x20;
             return;
     }
 }
 
 void Rfid::end() {
+    if(!powered) {
+        digitalWrite(rfidRstPin, LOW);
+        return;
+    }
+    powered = false;
+
     if(isCardDetected()) {
         memcpy(&lastCardUid, &mfrc522.uid, sizeof(lastCardUid));
     }
@@ -111,6 +120,14 @@ bool Rfid::isNewCardDetected() {
     }
     
     return false;
+}
+
+bool Rfid::isIsoDepDetected() {
+    return isoDepDetected;
+}
+
+MFRC522 &Rfid::getReader() {
+    return mfrc522;
 }
 
 MFRC522::MIFARE_Key defaultMifareKey = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};

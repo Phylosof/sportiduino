@@ -73,6 +73,14 @@ public:
 
     bool isNewCardDetected();
 
+    /**
+     * Returns true if the detected device supports ISO-DEP protocol. It may be a phone in card emulation mode.
+     * isCardDetected() returns false in this case.
+     */
+    bool isIsoDepDetected();
+
+    MFRC522 &getReader();
+
     bool cardWrite(uint8_t startPageAdr, const byte *data, uint16_t size);
 
     bool cardErase(uint8_t beginPageAddr, uint8_t endPageAddr);
@@ -126,6 +134,8 @@ private:
     uint8_t rfidRstPin = 0;
     uint8_t antennaGain = 0;
     CardType cardType = CardType::UNKNOWN;
+    bool isoDepDetected = false;
+    bool powered = false;
     bool authenticated = false;
 };
 
