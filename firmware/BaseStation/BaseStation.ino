@@ -219,6 +219,9 @@ uint8_t reedSwitchFlag = 0;
 uint8_t serialWakeupFlag = 0;
 uint16_t logNextRecordAddress = 0;
 
+// Arduino IDE inserts function prototypes before the first function, so the type should be known there
+struct PhoneLink;
+
 //--------------------------------------------------------------------
 // FUNCTIONS
 
