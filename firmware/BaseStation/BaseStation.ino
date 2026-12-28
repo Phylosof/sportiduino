@@ -36,7 +36,7 @@
 #define FW_MAJOR_VERS   12
 // If FW_MINOR_VERS more than MAX_FW_MINOR_VERS this is beta version HW_VERS.FW_MAJOR_VERS.0-beta.X
 // where X = (FW_MINOR_VERS - MAX_FW_MINOR_VERS)
-#define FW_MINOR_VERS   (MAX_FW_MINOR_VERS + 3)
+#define FW_MINOR_VERS   (MAX_FW_MINOR_VERS + 4)
 
 // If PCB has reed switch and you don't want RC522 powered every 25 secs uncomment option bellow 
 //#define NO_POLL_CARDS_IN_SLEEP_MODE
@@ -61,6 +61,9 @@
 #ifndef BATTERY_VOLTAGE_CORRECTION
     #define BATTERY_VOLTAGE_CORRECTION (-150)
 #endif
+
+// Hours in wait mode before going to sleep, if autosleep is turned on in the station settings
+#define AUTOSLEEP_HOURS 8
 
 // Wake up and stay in active mode by the reed switch.
 // Comment line below to only poll a card once, when the magnet is brought in sleep mode
@@ -220,7 +223,7 @@ const uint16_t MAX_LOG_RECORDS = I2C_EEPROM_MEMORY_SIZE/LOG_RECORD_SIZE;
 // Poll time in sleep mode (milliseconds)
 #define MODE_SLEEP_CARD_CHECK_PERIOD      25000
 
-const uint32_t AUTOSLEEP_TIME = 48UL*3600*1000;
+const uint32_t AUTOSLEEP_TIME = AUTOSLEEP_HOURS*3600UL*1000;
 
 #define MODE_ACTIVE   0
 #define MODE_WAIT     1
