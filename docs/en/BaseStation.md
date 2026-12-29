@@ -1,4 +1,4 @@
-# Base Station
+# Base station
 
 ### Scheme
 
@@ -11,7 +11,6 @@ The scheme and PCB are made in KiCad program.
 The components are mounted on a printed circuit board.
 Connection with an RFID board is via soldered connection with a pin connector.
 You can order the manufacture of PCB in China (e.g. [JLCPCB](https://jlcpcb.com/)).
-It will cost around 0.9-1$ per piece with delivery.
 
 ![](/hardware/BaseStation/prod/v3/sportiduino-base-v3-pcb.png?raw=true "PCB")
 
@@ -41,7 +40,7 @@ Thus during operation an integral consumption of about 1.7 mA can be expected.
 Fully charged batteries last for 45 days of continuous operation.
 
 To reduce consumption while waiting for the competition, the Sleep mode is implemented.
-Consumption is about 15 mkA.
+Consumption is about 15 µA.
 Fully charged batteries last for 5 years.
 To achieve this, on the RFID board the LED and pull-up resistors must be accurately removed (see [Base Station Assembly](BaseStationAssembly.md)).
 
@@ -81,7 +80,7 @@ Search and record time depend on the card volume:
 
 Factor in the Wait or Active mode delay - up to 1000 or 250 ms accordingly.
 
-A Fast mark mode exists.
+A Fast Punch mode exists.
 The last station number is always recorded into the sixth page on a card.
 It reduced the card lifetime.
 
@@ -92,17 +91,15 @@ During operation, a watch-dog is running which restarts the station should the s
 Using the Config master card, you can set:
 
 - the duration of the Active mode,
-- checking start and finish punches,
+- Start as Check mode,
 - checking the initialization time of the cards,
-- Fast mark mode,
+- Fast Punch mode,
 - antenna gain,
 - password.
 
-With checking the start and finish punches, the Start station (number 240) will only accept cleared cards.
-Other stations will respond to the cards only with a punch of the Start station.
-And after the Finish station (number 245), the card can no longer be punched at other stations before cleaning.
-This will avoid any mistakes and accidents.
-By default all these checks are disabled, the password is 0, 0, 0.
+With Start as Check mode, the Start station (number 240) will only accept cleared cards.
+
+By default all special modes are disabled, the password is 0-0-0.
 
 ### The Clearing station
 
@@ -130,7 +127,7 @@ The time of checking is approximately the same as the time of punching, so parti
 A password system is used to protect against unauthorized resetting of installed stations.
 
 The password consists of three numbers from 0 to 255 (three bytes).
-The default password is 0, 0, 0.
+The default password is 0-0-0.
 All master cards work only with the correct password in the first data block.
 A Config master card is used to send the password to the base station.
 The password is stored in the EEPROM memory.
@@ -141,6 +138,7 @@ Errors:
 
 | Repetitions | Duration in ms | Meaning |
 | --- | --- | --- |
+| 2 |  80 | DS3231 broken or not connected
 | 3 | 100 | The clock is not right
 | 4 | 100 | The master card password is wrong
 | 5 | 100 | The battery is low

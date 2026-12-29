@@ -41,9 +41,9 @@ There are no buttons and no other interface at the station.
 All information is exchanged contactlessly.
 The optimum response area is 0.5 - 2 cm above the station.
 
-![](/Images/BaseStation1.jpg?raw=true)
+![](/img/BaseStation1.jpg?raw=true)
 
-![](/Images/2017_09_30_09_34_45.jpg?raw=true)
+![](/img/2017_09_30_09_34_45.jpg?raw=true)
 
 A real-time clock IC is installed in the station.
 Clock has a small accuracy error,
@@ -65,7 +65,7 @@ Card is polled every 1 second.
 Battery will last for a half of year.
 * **Active mode.**
 Card is polled every 0.25 seconds.
-Fastest mark mode. Battery will last for 45 days.
+Fastest punch mode. Battery will last for 45 days.
 
 Base stations, depending on the number assigned to them (from 1 to 255), can perform different functions:
 
@@ -93,21 +93,19 @@ A beep indicates the success of the procedure.
 A station with a USB connector for connecting to a computer.
 It is needed to configure base stations, write and read cards.
 
-![](/Images/MasterStation1.jpg?raw=true)
+![](/img/MasterStation1.jpg?raw=true)
 
 ## Instructions for participants
 
-* For punching, you should to bring the card approximately to the center of the white circle on the front side of the station.
+* For punching, you should to bring the card to the center of the white circle on the front side of the station.
 * In case of successful punching the station will emit a sound signal and blink once with the LED.
-* Optimum response range 0.5 — 2 cm.
-* If the card is far from the station, the punch may not work the first time.
+* Optimum response range 0.5 — 2 cm. If the card is far from the station, the punch may not work the first time.
 * When punching, you do not need to move the card from side to side, this makes it difficult to read and write the card.
 * If you fail to punch remove the card and bring it up again, slowly lowering it to the center of the white circle at the station.
 * Time of punching is from 0.06 to 0.4 seconds if the station is in Active mode.
-* If you came to the station first it may need to be woken up station. The time of punching in this case will be from 0.06 to 1.2 seconds.
+* If you came to the control point (CP) first it may need to be woken up station. The time of punching in this case will be from 0.06 to 1.2 seconds.
 * When you try to re-punch, the station will emit two short beeps without recording a new punch.
 If you are not sure whether you punched in the first time, it’s worth repeating.
-* Without a mark at the Start station the card may not work. In this case you need to return to the start.
 * If you came to the CP at the same time as another participant then you need to punch one at a time.
 It is impossible to simultaneously bring two or more cards to the station. In this case the punch will be recorded only on one of the cards.
 
@@ -129,7 +127,7 @@ There is also a user manual.
 To connect the station, click the `Connect` button.
 If the connection is successful the message `Master station is connected` is displayed in the log area.
 
-![](/Images/SportiduinoPQ-Connect.jpg?raw=true)
+![](/img/SportiduinoPQ-Connect.jpg?raw=true)
 
 If you cannot connect the station, check the connection.
 Problems may arise if used another device connected via serial port.
@@ -146,7 +144,7 @@ If successful the station will beep once.
 If the `Autoincrement` box is checked the number in the input field will increase by 1.
 If the process failed (series of short beeps) try the procedure again.
 
-![](/Images/SportiduinoPQ-InitCard.jpg?raw=true)
+![](/img/SportiduinoPQ-InitCard.jpg?raw=true)
 
 The card number can be set in the range from 1 to 65535.
 But base stations will not backup punches for cards with the number over 4000.
@@ -165,7 +163,7 @@ Already initialized cards can be cleared at Clear station with keeping the card 
 
 For quick preparing the base station by UART using USB-to-TTL converter.
 
-![](/Images/ProgrammerWire.jpg?raw=true)
+![](/img/ProgrammerWire.jpg?raw=true)
 
 Connect it to the base station Prog connector. DTR pin must be disconnected.
 
@@ -174,21 +172,21 @@ In the SportduinoPQ program, in the `Config` tab, in the `Config by UART` sectio
 set the number of serial port corresponding the USB-to-TTL converter and click the `Write` button.
 The current time and all other settings will be recorded in the base station.
 
-![](/Images/SportiduinoPQ-ConfigByUart.jpg?raw=true)
+![](/img/SportiduinoPQ-ConfigByUart.jpg?raw=true)
 
 To make sure that the settings are recorded correctly click on the `Read` button.
 After that the current station settings will appear on the screen.
 The station will remain in current mode.
 
-![](/Images/SportiduinoPQ-ConfigByUart2.jpg?raw=true)
+![](/img/SportiduinoPQ-ConfigByUart2.jpg?raw=true)
 
 **Warning!**
 Set the current password correctly in the SportduinoPQ program.
-After the station is assembled the default password is 0,0,0.
+After the station is assembled the default password is 0-0-0.
 If you do not correctly set the password, the base station will not accept settings from the master card.
 You can reset password by writing new settings by UART.
 
-![](/Images/SportiduinoPQ-Pwd.jpg?raw=true)
+![](/img/SportiduinoPQ-Pwd.jpg?raw=true)
 
 ### Master cards
 
@@ -206,7 +204,7 @@ After 3 seconds of LED lighting the station will beep once (the battery Ok) or b
 
 To set the time you need to bring card to the master station and click `Create` in the `Date/Time Card` section in the `Card` tab.
 
-![](/Images/SportiduinoPQ-DateTimeCreate.jpg?raw=true)
+![](/img/SportiduinoPQ-DateTimeCreate.jpg?raw=true)
 
 The station will beep 4 times.
 After the third signal bring the card to the base station.
@@ -226,7 +224,7 @@ The station will beep once.
 
 There are separate buttons for special stations (Start, Finish, Clear and Check).
 
-![](/Images/SportiduinoPQ-SetNum.jpg?raw=true)
+![](/img/SportiduinoPQ-SetNum.jpg?raw=true)
 
 ### Put stations into Sleep mode
 
@@ -237,7 +235,7 @@ Then bring the created master card to the base station.
 The station will beep 4 times and will go into Sleep mode.
 To awakening stations you need to bring a participant card to it for up to 30 seconds.
 
-![](/Images/SportiduinoPQ-SetSleep.jpg?raw=true)
+![](/img/SportiduinoPQ-SetSleep.jpg?raw=true)
 
 When creating a Sleep card you can specify the date the station automatically wakes up in the `Wake Up Time` field.
 At this time the base station will automatically switch to Active mode and the first participant will not have to wait a second for punching.
@@ -248,19 +246,19 @@ If you want to put the base stations into Sleep mode for a long time then set an
 The duration of the Active mode, additional checks and antenna gain of the base station can be set on the tab `Config`,
 and record to the station using the master card.
 
-![](/Images/SportiduinoPQ-OtherSettings.jpg?raw=true)
+![](/img/SportiduinoPQ-OtherSettings.jpg?raw=true)
 
 Using passwords protects unauthorized change of the stations settings.
-After the build, the default password is 0, 0, 0.
+After the build, the default password is 0-0-0.
 If you set a new password and forget it then to reset the password you will need to update the settings by UART.
 It is recommended that you keep your password in a safe place.
 
 Settings details:
 - `Active Time` — the working time in active mode.
 If during this time no one punch at the station the station will go to the Waiting mode.
-- `Start/Finish` — enables checking Start and Finish punches at the participants' cards.
+- `Start as Check` — enables checking no punches before start on participants' cards.
 - `Check InitTime` — enables checking the initialization time of card.
-- `Fast Mark` — enables quick punching mode.
+- `Fast Punch` — enables quick punching mode.
 This reduces the time spent by the participant when the base station records the punch on the participant's card.
 But it also reduces the resource life of the cards and its will fail faster.
 - `Antenna Gain` - gain of MFRC522 module.
@@ -278,7 +276,7 @@ The process is long, you need to carefully keep the card in the optimal recordin
 After successful bring the card to the master station and click `Read` button in the `Dump Card` section.
 The result will be displayed in the log area.
 
-![](/Images/SportiduinoPQ-SetDump.jpg?raw=true)
+![](/img/SportiduinoPQ-SetDump.jpg?raw=true)
 
 ### Checking base stations
 
@@ -295,7 +293,7 @@ bring the master card to the master station and in the SportidunoPQ program clic
 After that all information about the base station will be displayed in the log area.
 Also the field values in all tabs of the SportiduinoPQ will changed in accordance with the current settings of the base station.
 
-![](/Images/SportiduinoPQ-GetInfo.jpg?raw=true)
+![](/img/SportiduinoPQ-GetInfo.jpg?raw=true)
 
 ## Reading cards and preparing results
 
@@ -307,5 +305,5 @@ You can also use SportiduinoPQ to quickly view punches from cards.
 To do this bring the card to the station and in the `Main` tab, click `Read Card` button. 
 The result will be displayed in the log area.
 
-![](/Images/SportiduinoPQ-ReadCard.jpg?raw=true)
+![](/img/SportiduinoPQ-ReadCard.jpg?raw=true)
 

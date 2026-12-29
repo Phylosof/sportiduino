@@ -1,11 +1,14 @@
 #include <sportiduino.h>
 #include "sportidentprotocol.h"
 
-#define HW_VERS           1
-#define FW_MAJOR_VERS     8
+#ifndef HW_VERS
+    #define HW_VERS       1
+#endif
+
+#define FW_MAJOR_VERS     11
 // If FW_MINOR_VERS more than MAX_FW_MINOR_VERS this is beta version HW_VERS.FW_MINOR_VERS.0-beta.X
 // where X is (FW_MINOR_VERS - MAX_FW_MINOR_VERS)
-#define FW_MINOR_VERS     3
+#define FW_MINOR_VERS     0
 
 
 //-----------------------------------------------------------
@@ -52,6 +55,9 @@ enum Resp {
 
 #define EEPROM_CONFIG_ADDR 0x3EE
 
+const uint8_t NTAG213_PAGE4_FACTORY_DATA[] = {0x01, 0x03, 0xa0, 0x0c};
+const uint8_t NTAG215_216_PAGE4_FACTORY_DATA[] = {0x03, 0x00, 0xfe, 0x00};
+
 //-----------------------------------------------------------
 
 using SiProto = SportidentProtocol;
@@ -59,6 +65,8 @@ using SiProto = SportidentProtocol;
 struct __attribute__((packed)) Configuration {
     uint8_t antennaGain;
     int8_t timezone; // timezone in 1/4 hours
+    // v1.11 and later
+    uint32_t ntagAuthPassword;
 };
 
 //-----------------------------------------------------------
@@ -75,15 +83,15 @@ void handleCmd(uint8_t cmdCode, uint8_t *data, uint8_t dataSize);
 void handleSiCmd(uint8_t cmdCode, uint8_t *data, uint8_t dataSize);
 void sieDetectCard();
 void sieCardRemoved();
+void sieCardReadError();
 bool sieSendDataBlock(uint8_t blockNumber);
 bool sieSendAllDataBlocks(bool shortFormat);
-void setPwd(uint8_t newPwd[]);
-uint8_t getPwd(uint8_t i);
 
 //-----------------------------------------------------------
 // VARIABLES
 static Configuration config;
 static Rfid rfid;
+static uint8_t password[3] = {0, 0, 0};
 static SerialProtocol serialProto;
 static SiProto siProto;
 static bool sieMode = true; // Sportident emulation mode (continuos readout)
@@ -98,13 +106,15 @@ void setup() {
     digitalWrite(BUZZ_PIN, LOW);
     digitalWrite(RC522_RST_PIN, LOW);
 
-    readConfig(&config, sizeof(Configuration), EEPROM_CONFIG_ADDR);
+    readConfig((uint8_t*)&config, sizeof(Configuration), EEPROM_CONFIG_ADDR);
     if(config.antennaGain > MAX_ANTENNA_GAIN || config.antennaGain < MIN_ANTENNA_GAIN) {
         config.antennaGain = DEFAULT_ANTENNA_GAIN;
         config.timezone = 0;
+        config.ntagAuthPassword = 0xFFFFFFFF;
     }
 
     rfid.init(RC522_SS_PIN, RC522_RST_PIN, config.antennaGain);
+    rfid.setAuthPassword((uint8_t*)&config.ntagAuthPassword);
     serialProto.init(SERIAL_START_BYTE, 38400);
 
     digitalWrite(LED_PIN, HIGH);
@@ -175,7 +185,7 @@ uint8_t writeMasterCard(uint8_t masterCode, byte *data = NULL, uint16_t size = 0
 
     byte head[] = {
         0, masterCode, 255, FW_MAJOR_VERS,
-        getPwd(0), getPwd(1), getPwd(2), 0
+        password[0], password[1], password[2], 0
     };
 
     if(!rfid.cardWrite(CARD_PAGE_INIT, head, sizeof(head))) {
@@ -192,6 +202,11 @@ uint8_t writeMasterCard(uint8_t masterCode, byte *data = NULL, uint16_t size = 0
 }
 
 void funcWriteMasterTime(uint8_t *serialData, uint8_t dataSize) {
+    if(dataSize < 6) {
+        signalError(ERROR_BAD_DATASIZE);
+        return;
+    }
+
     byte data[] = {
         serialData[1], serialData[0], serialData[2], 0,  // month, year, day, 0
         serialData[3], serialData[4], serialData[5], 0   // hour, minute, second, 0
@@ -208,6 +223,11 @@ void funcWriteMasterTime(uint8_t *serialData, uint8_t dataSize) {
 }
 
 void funcWriteMasterNum(uint8_t *serialData, uint8_t dataSize) {
+    if(dataSize < 1) {
+        signalError(ERROR_BAD_DATASIZE);
+        return;
+    }
+
     byte data[] = {serialData[0], 0, 0, 0};     // station num
     
     uint8_t error = writeMasterCard(MASTER_CARD_SET_NUMBER, data, sizeof(data));
@@ -220,7 +240,7 @@ void funcWriteMasterNum(uint8_t *serialData, uint8_t dataSize) {
 }
 
 void funcWriteMasterConfig(uint8_t *serialData, uint8_t dataSize) {
-    if(dataSize != 6) {
+    if(dataSize < 6) {
         signalError(ERROR_BAD_DATASIZE);
         return;
     }
@@ -234,19 +254,53 @@ void funcWriteMasterConfig(uint8_t *serialData, uint8_t dataSize) {
     }
 }
 
+void funcWriteMasterPassword(uint8_t *serialData, uint8_t dataSize) {
+    if(dataSize < 3) {
+        signalError(ERROR_BAD_DATASIZE);
+        return;
+    }
+
+    uint8_t error = writeMasterCard(MASTER_CARD_PASSWORD, serialData, dataSize);
+
+    if(error) {
+        signalError(error);
+    } else {
+        signalOK();
+    }
+}
+
 void funcApplyPassword(uint8_t *serialData, uint8_t dataSize) {
-    setPwd(serialData);
+    if(dataSize < 3) {
+        signalError(ERROR_BAD_DATASIZE);
+        return;
+    }
+    memcpy(password, serialData, 3);
     signalOK();
 }
 
-void funcReadSettings(uint8_t *serialData, uint8_t dataSize) {
+void funcReadSettings(uint8_t *, uint8_t ) {
     serialProto.start(RESP_FUNC_SETTINGS);
-    serialProto.add((uint8_t*)&config, sizeof(Configuration));
+    // Send first 2 bytes of configuration (without ntagAuthPassword)
+    serialProto.add((uint8_t*)&config, 2);
     serialProto.send();
 }
 
+void funcWriteMasterAuthPassword(uint8_t *serialData, uint8_t dataSize) {
+    if(dataSize < 4) {
+        signalError(ERROR_BAD_DATASIZE);
+        return;
+    }
+
+    uint8_t error = writeMasterCard(MASTER_CARD_AUTH_PASSWORD, serialData, dataSize);
+    if(error) {
+        signalError(error);
+    } else {
+        signalOK();
+    }
+}
+
 void funcWriteSettings(uint8_t *serialData, uint8_t dataSize) {
-    if(dataSize != sizeof(Configuration)) {
+    if(dataSize != sizeof(Configuration) && dataSize != 2 /*old config format*/) {
         signalError(ERROR_BAD_DATASIZE);
         return;
     }
@@ -256,24 +310,78 @@ void funcWriteSettings(uint8_t *serialData, uint8_t dataSize) {
         signalError(ERROR_BAD_SETTINGS);
         return;
     }
-    memcpy(&config, newConfig, sizeof(Configuration));
-    writeConfig(&config, sizeof(Configuration), EEPROM_CONFIG_ADDR);
+    memcpy(&config, newConfig, dataSize);
+    writeConfig((uint8_t*)&config, sizeof(Configuration), EEPROM_CONFIG_ADDR);
+    rfid.setAntennaGain(config.antennaGain);
+    rfid.setAuthPassword((uint8_t*)&config.ntagAuthPassword);
     signalOK();
 }
 
-void funcInitPaticipantCard(uint8_t *serialData, uint8_t dataSize) {
+bool clearCard() {
+    uint8_t maxPage = rfid.getCardMaxPage();
+
+    // Clear card from last page
+    uint8_t c = 0;
+    for(uint8_t page = maxPage - 3; page > CARD_PAGE_INIT_TIME; page -= 4) {
+        if(c % 10 == 0) {
+            digitalWrite(LED_PIN, HIGH);
+        } else if(c % 5 == 0) {
+            digitalWrite(LED_PIN, LOW);
+        }
+        ++c;
+
+        if(!rfid.cardErase4Pages(page)) {
+            return false;
+        }
+    }
+
+    uint8_t tail = (maxPage - CARD_PAGE_INIT_TIME)%4;
+    // Erase the tail if necessary
+    if (tail > 0) {
+        // Erase the remaining pages individually
+        for (uint8_t i = tail; i > 0; --i) {
+            uint8_t pageToErase = CARD_PAGE_INIT_TIME + i;
+
+            // Attempt to erase a single page
+            if (!rfid.cardPageErase(pageToErase)) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+void funcInitParticipantCard(uint8_t *serialData, uint8_t dataSize) {
+    if(dataSize < 14) {
+        signalError(ERROR_BAD_DATASIZE);
+        return;
+    }
     if(!rfid.isCardDetected()) {
         signalError(ERROR_CARD_NOT_FOUND);
         return;
     }
 
-    uint8_t maxPage = rfid.getCardMaxPage();
+    bool writeProtection = false;
+    bool readProtection = false;
+    if(dataSize > 14) {
+        uint8_t flags = serialData[14];
+        writeProtection = (flags & 1);
+        readProtection = (flags & 2);
+    }
+    if(!rfid.cardEnableDisableAuthentication(writeProtection, readProtection)) {
+        signalError(ERROR_CARD_WRITE);
+        return;
+    }
+
     digitalWrite(LED_PIN, HIGH);
-    if(!rfid.cardErase(CARD_PAGE_START, maxPage)) {
+
+    if(!clearCard()) {
         signalError(ERROR_CARD_WRITE);
         digitalWrite(LED_PIN, LOW);
         return;
     }
+
     digitalWrite(LED_PIN, LOW);
 
     byte data[] = {
@@ -291,8 +399,8 @@ void funcInitPaticipantCard(uint8_t *serialData, uint8_t dataSize) {
     signalOK();
 }
 
-void funcWriteInfo(uint8_t *serialData, uint8_t dataSize) {
-    if(dataSize != 8) {
+void funcWritePages6_7(uint8_t *serialData, uint8_t dataSize) {
+    if(dataSize < 8) {
         signalError(ERROR_BAD_DATASIZE);
         return;
     }
@@ -321,7 +429,7 @@ void funcWriteMasterBackup(uint8_t*, uint8_t) {
 }
 
 void funcWriteGetInfoCard(uint8_t*, uint8_t) {
-    uint8_t error = writeMasterCard(MASTER_CARD_GET_INFO);
+    uint8_t error = writeMasterCard(MASTER_CARD_STATE);
 
     if(error) {
         signalError(error);
@@ -331,6 +439,10 @@ void funcWriteGetInfoCard(uint8_t*, uint8_t) {
 }
 
 void funcWriteMasterSleep(uint8_t *serialData, uint8_t dataSize) {
+    if(dataSize < 6) {
+        signalError(ERROR_BAD_DATASIZE);
+        return;
+    }
     // wakeup time
     byte data[] = {
         serialData[1], serialData[0], serialData[2], 0,
@@ -362,7 +474,7 @@ void funcReadBackup(uint8_t*, uint8_t) {
     serialProto.add(pageData[0]);   // add station number
 
     uint8_t maxPage = rfid.getCardMaxPage();
-    if(pageData[3] > 0) { // have timestamps
+    if(pageData[3] == 1) { // old format with timestamps
         serialProto.add(0xff); // flag: have timestamps
         uint16_t timeHigh12bits = 0;
         uint32_t initTime = 0;
@@ -402,22 +514,28 @@ void funcReadBackup(uint8_t*, uint8_t) {
             serialProto.add(pageData[2]);
             serialProto.add(pageData[3]);
         }
-    } else {
-        for(uint8_t page = CARD_PAGE_BACKUP_START; page <= maxPage; ++page) {
+    } else if(pageData[3] >= 10) { // new format (FW version 10 or greater)
+        serialProto.add(0xff); // flag: have timestamps
+        uint16_t lastTimeHigh16bits = 0;
+        for(uint8_t page = CARD_PAGE_INFO1; page <= maxPage; ++page) {
             if(!rfid.cardPageRead(page, pageData)) {
                 signalError(ERROR_CARD_READ);
                 return;
             }
-                
-            for(uint8_t i = 0; i < 4; i++) {
-                for(uint8_t y = 0; y < 8; y++) {
-                    if(pageData[i] & (1 << y)) {
-                        uint16_t num = (page - CARD_PAGE_BACKUP_START)*32 + i*8 + y;
-                        serialProto.add(num >> 8);
-                        serialProto.add(num & 0xFF);
-                    }
+
+            if(pageData[0] == 0 && pageData[1] == 0) {
+                uint16_t timeHigh16bits = byteArrayToUint32(pageData) & 0xffff;
+                if(timeHigh16bits > 0 && timeHigh16bits != lastTimeHigh16bits) {
+                    lastTimeHigh16bits = timeHigh16bits;
                 }
+                continue;
             }
+            serialProto.add(pageData[0]); // card number first byte
+            serialProto.add(pageData[1]); // card number second byte
+            serialProto.add(lastTimeHigh16bits >> 8);
+            serialProto.add(lastTimeHigh16bits & 0xff);
+            serialProto.add(pageData[2]); // timestamps
+            serialProto.add(pageData[3]); // timestamps
         }
     }
 
@@ -436,13 +554,23 @@ void funcReadCard(uint8_t*, uint8_t) {
         signalError(ERROR_CARD_READ);
         return;
     }
+
     if(pageData[2] == 0xff) {
         return;
     }
+
+    uint8_t *cardNumPointer = pageData;
+    if(memcmp(pageData, NTAG213_PAGE4_FACTORY_DATA, 4) == 0
+            || memcmp(pageData, NTAG215_216_PAGE4_FACTORY_DATA, 4) == 0) {
+        // Reset card number
+        cardNumPointer[0] = 0;
+        cardNumPointer[1] = 0;
+    }
+
     serialProto.start(RESP_FUNC_MARKS);
     // Output the card number
-    serialProto.add(pageData[0]);
-    serialProto.add(pageData[1]);
+    serialProto.add(cardNumPointer[0]);
+    serialProto.add(cardNumPointer[1]);
 
     if(!rfid.cardPageRead(CARD_PAGE_INIT_TIME, pageData)) {
         signalError(ERROR_CARD_READ);
@@ -481,7 +609,7 @@ void funcReadCard(uint8_t*, uint8_t) {
             return;
         }
 
-        if(pageData[0] == 0) { // no new punches
+        if(pageIsEmpty(pageData)) { // no new punches
             break;
         }
         // Output station number
@@ -510,17 +638,24 @@ void funcReadCard(uint8_t*, uint8_t) {
     serialProto.send();
 }
 
-void funcReadRawCard(uint8_t*, uint8_t) {
+void funcReadRawCard(uint8_t* serialData, uint8_t dataSize) {
     uint8_t error = ERROR_CARD_NOT_FOUND;
     byte pageData[] = {0,0,0,0};
 
-    serialProto.start(RESP_FUNC_RAW_DATA);
-
     if(rfid.isCardDetected()) {
         error = ERROR_CARD_READ;
-        uint8_t maxPage = rfid.getCardMaxPage();
+        uint8_t firstPage = CARD_PAGE_INIT;
+        uint8_t lastPage = rfid.getCardMaxPage();
 
-        for(uint8_t page = CARD_PAGE_INIT; page <= maxPage; page++) {
+        if (dataSize > 1) {
+            firstPage = serialData[0];
+            uint8_t numPages = serialData[1];
+            numPages = max(numPages, 1);
+            lastPage = min(firstPage + numPages - 1, lastPage);
+        }
+
+        serialProto.start(RESP_FUNC_RAW_DATA);
+        for(uint8_t page = firstPage; page <= lastPage; page++) {
             if(!rfid.cardPageRead(page, pageData)) {
                 error = ERROR_CARD_READ;
                 break;
@@ -558,7 +693,7 @@ void funcGetVersion(uint8_t*, uint8_t) {
 }
 
 void callRfidFunction(void (*func)(uint8_t*, uint8_t), uint8_t *data, uint8_t dataSize) {
-    rfid.begin(config.antennaGain);
+    rfid.begin();
     func(data, dataSize);
     rfid.end();
 }
@@ -571,14 +706,20 @@ void handleCmd(uint8_t cmdCode, uint8_t *data, uint8_t dataSize) {
         case 0x42:
             callRfidFunction(funcWriteMasterNum, data, dataSize);
             break;
+        case 0x43:
+            callRfidFunction(funcWriteMasterPassword, data, dataSize);
+            break;
         case 0x5A:
             callRfidFunction(funcWriteMasterConfig, data, dataSize);
             break;
+        case 0x5B:
+            callRfidFunction(funcWriteMasterAuthPassword, data, dataSize);
+            break;
         case 0x44:
-            callRfidFunction(funcInitPaticipantCard, data, dataSize);
+            callRfidFunction(funcInitParticipantCard, data, dataSize);
             break;
         case 0x45:
-            callRfidFunction(funcWriteInfo, data, dataSize);
+            callRfidFunction(funcWritePages6_7, data, dataSize);
             break;
         case 0x46:
             funcGetVersion(data, dataSize);
@@ -701,11 +842,11 @@ void handleSiCmd(uint8_t cmdCode, uint8_t *data, uint8_t dataSize) {
             break;
         case SiProto::CMD_GET_TIME:
             {
-                uint8_t data[] = {
+                const uint8_t emptyData[] = {
                     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
                 };
                 siProto.start(cmdCode);
-                siProto.add(data, sizeof(data));
+                siProto.add(emptyData, sizeof(emptyData));
                 siProto.send();
             }
             break;
@@ -713,19 +854,19 @@ void handleSiCmd(uint8_t cmdCode, uint8_t *data, uint8_t dataSize) {
         case SiProto::CMD_READ_SI6:
             {
                 uint8_t blockNumber = data[0];
-                rfid.begin(config.antennaGain);
+                rfid.begin();
                 bool autosend = false; // not implemented
                 if(blockNumber == 0x00 && autosend) {
                     if(!sieSendAllDataBlocks(true)) {
-                        beepError();
+                        sieCardReadError();
                     }
                 } else if(blockNumber == 0x08) {
                     if(!sieSendAllDataBlocks(false)) {
-                        beepError();
+                        sieCardReadError();
                     }
                 } else {
                     if(!sieSendDataBlock(blockNumber)) {
-                        beepError();
+                        sieCardReadError();
                     }
                 }
                 rfid.end();
@@ -780,7 +921,8 @@ uint32_t getPunchTime(const byte *pageData, uint32_t initTime) {
     return punchTime;
 }
 
-uint32_t readStartTime(uint32_t initTime, uint8_t *pageStartPunch) {
+bool readStart(uint32_t initTime, uint32_t *startTime, uint8_t *pageStartPunch) {
+    *startTime = 0;
     *pageStartPunch = CARD_PAGE_START;
     const uint8_t beginPage = CARD_PAGE_START;
     const uint8_t endPage = beginPage + 10; // read only first 10 punches
@@ -788,44 +930,47 @@ uint32_t readStartTime(uint32_t initTime, uint8_t *pageStartPunch) {
 
     for(uint8_t page = beginPage; page < endPage; ++page) {
         if(!rfid.cardPageRead(page, pageData)) {
-            return 0;
+            return false;
         }
 
         uint8_t cp = pageData[0];
         if(cp == START_STATION_NUM) {
+            *startTime = getPunchTime(pageData, initTime);
             *pageStartPunch = page;
-            return getPunchTime(pageData, initTime);
+            return true;
         }
     }
-    return 0;
+    // no start punch found
+    return true;
 }
 
-uint32_t readFinishTime(uint32_t initTime, uint8_t *pageFinishPunch) {
+bool readFinish(uint32_t initTime, uint32_t *finishTime, uint8_t *pageFinishPunch) {
+    *finishTime = 0;
     *pageFinishPunch = 0;
     uint8_t newPage = 0;
     uint8_t lastNum;
-    findNewPage(&rfid, &newPage, &lastNum);
-    if(!newPage || newPage == CARD_PAGE_START) {
-        return 0;
+    if(!findNewPage(&rfid, &newPage, &lastNum)) {
+        return false;
     }
     *pageFinishPunch = newPage;
     uint8_t endPage = newPage;
-    uint8_t beginPage = min(CARD_PAGE_START, endPage - 10);
+    uint8_t beginPage = max(CARD_PAGE_START, endPage - 10);
     byte pageData[4];
 
     for(uint8_t page = endPage - 1; page >= beginPage; --page) {
         if(!rfid.cardPageRead(page, pageData)) {
-            return 0;
+            return false;
         }
 
         uint8_t cp = pageData[0];
         if(cp == FINISH_STATION_NUM) {
+            *finishTime = getPunchTime(pageData, initTime);
             *pageFinishPunch = page;
-            return getPunchTime(pageData, initTime);
+            return true;
         }
-
     }
-    return 0;
+    // no finish punch found
+    return true;
 }
 
 uint8_t *currentCardNumber = nullptr;
@@ -880,9 +1025,14 @@ void sieCardRemoved() {
     siProto.send();
 }
 
+void sieCardReadError() {
+    sieCardRemoved();
+    beepError();
+}
+
 bool sieSendDataBlock(uint8_t blockNumber) {
-    if(!currentCardNumber) {
-        siProto.error();
+    if(!currentCardNumber || !rfid.isCardDetected()) {
+        //siProto.error();
         return false;
     }
 
@@ -908,7 +1058,10 @@ bool sieSendDataBlock(uint8_t blockNumber) {
         clear.cn = 0;
 
         uint8_t finishPunchOrEmptyPage = 0;
-        uint32_t finishTime = readFinishTime(currentCardInitTime, &finishPunchOrEmptyPage);
+        uint32_t finishTime = 0;
+        if(!readFinish(currentCardInitTime, &finishTime, &finishPunchOrEmptyPage)) {
+            return false;
+        }
         if(finishTime) {
             finish.fromUnixtime(finishTime, config.timezone);
             finish.cn = 0;
@@ -918,11 +1071,14 @@ bool sieSendDataBlock(uint8_t blockNumber) {
         }
 
         uint8_t pageStartPunch = 0;
-        uint32_t startTime = readStartTime(currentCardInitTime, &pageStartPunch); 
+        uint32_t startTime = 0;
+        if(!readStart(currentCardInitTime, &startTime, &pageStartPunch)) {
+            return false;
+        }
         if(startTime) {
             start.fromUnixtime(startTime, config.timezone);
             start.cn = 0;
-            blockOffset = CARD_PAGE_START - pageStartPunch + 1;
+            blockOffset = pageStartPunch - CARD_PAGE_START + 1;
             currentCpCount -= blockOffset;
         } else {
             blockOffset = 0;
@@ -1006,9 +1162,10 @@ bool sieSendDataBlock(uint8_t blockNumber) {
                 }
 
                 uint8_t cp = pageData[0];
-                if(cp != 0 && cp != START_STATION_NUM && cp != FINISH_STATION_NUM) {
+                if(cp == START_STATION_NUM || cp == FINISH_STATION_NUM) {
+                    siTimestamp.cn = 0;
+                } else if(cp != 0) {
                     siTimestamp.cn = cp;
-
                     uint32_t punchTime = getPunchTime(pageData, currentCardInitTime);
                     siTimestamp.fromUnixtime(punchTime, config.timezone);
                 }
@@ -1033,15 +1190,5 @@ bool sieSendAllDataBlocks(bool shortFormat) {
         }
     }
     return true;
-}
-
-uint8_t pwd[] = {0, 0, 0};
-
-void setPwd(uint8_t newPwd[]) {
-    memcpy(pwd, newPwd, 3);
-}
-
-uint8_t getPwd(uint8_t i) {
-    return pwd[i];
 }
 

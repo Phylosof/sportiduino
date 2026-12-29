@@ -37,11 +37,13 @@ void beep_w(const uint8_t ledPin, const uint8_t buzPin, uint16_t freq, uint16_t 
         Watchdog.reset();
         
         digitalWrite(ledPin, HIGH);
+#if !defined(SILENT_BEEP)
         if(freq > 0) {
             tone(buzPin, freq, ms);
         } else {
             digitalWrite(buzPin, HIGH);
         }
+#endif
         
         delay(ms);
         Watchdog.reset();
@@ -56,7 +58,8 @@ void beep_w(const uint8_t ledPin, const uint8_t buzPin, uint16_t freq, uint16_t 
     }
 }
 
-void findNewPage(Rfid *rfid, uint8_t *newPage, uint8_t *lastNum) {
+bool findNewPage(Rfid *rfid, uint8_t *newPage, uint8_t *lastNum) {
+    DEBUG_PRINTLN(F("findNewPage"));
     uint8_t startPage = CARD_PAGE_START;
     uint8_t endPage = rfid->getCardMaxPage() + 1; // page after last page
     uint8_t page = startPage;
@@ -68,9 +71,12 @@ void findNewPage(Rfid *rfid, uint8_t *newPage, uint8_t *lastNum) {
 
     while(startPage < endPage) {   
         page = (startPage + endPage)/2;
+        DEBUG_PRINT(F("page: "));
+        DEBUG_PRINTLN(page);
 
         if(!rfid->cardPageRead(page, pageData)) {
-            return;
+            DEBUG_PRINTLN(F("page read failed"));
+            return false;
         }
 
         num = pageData[0];
@@ -85,9 +91,18 @@ void findNewPage(Rfid *rfid, uint8_t *newPage, uint8_t *lastNum) {
     if(num > 0) {
         ++page;
     }
+    DEBUG_PRINT(F("new page: "));
+    DEBUG_PRINT(page);
+    DEBUG_PRINT(F(", num: "));
+    DEBUG_PRINTLN(num);
 
     *newPage = page;
     *lastNum = num;
+    return true;
+}
+
+bool pageIsEmpty(const byte *pageData) {
+    return (pageData[0] == 0 && pageData[1] == 0 && pageData[2] == 0 && pageData[3] == 0);
 }
 
 bool uint32ToByteArray(uint32_t value, byte *byteArray) {
@@ -108,7 +123,7 @@ uint32_t byteArrayToUint32(const byte *byteArray) {
     return value;
 }
 
-bool readConfig(Configuration *config, uint8_t configSize, uint16_t eepromConfigAddress) {
+bool readConfig(uint8_t *config, uint8_t configSize, uint16_t eepromConfigAddress) {
     uint16_t eepromAdr = eepromConfigAddress;
     for(uint8_t i = 0; i < configSize; ++i) {
         *((uint8_t*)config + i) = majEepromRead(eepromAdr);
@@ -118,7 +133,7 @@ bool readConfig(Configuration *config, uint8_t configSize, uint16_t eepromConfig
     return true;
 }
 
-bool writeConfig(Configuration *newConfig, uint8_t configSize, uint16_t eepromConfigAddress) {
+bool writeConfig(uint8_t *newConfig, uint8_t configSize, uint16_t eepromConfigAddress) {
     uint16_t eepromAdr = eepromConfigAddress;
     for(uint8_t i = 0; i < configSize; ++i) {
         majEepromWrite(eepromAdr, *((uint8_t*)newConfig + i));
@@ -180,6 +195,12 @@ void SerialProtocol::add(uint8_t dataByte) {
 
     serialBuffer[serialDataPos] = dataByte;
     serialDataPos++;
+}
+
+void SerialProtocol::addUint32(uint32_t data) {
+    uint8_t b[4];
+    uint32ToByteArray(data, b);
+    add(b, 4);
 }
 
 void SerialProtocol::add(const uint8_t *data, uint8_t size) {

@@ -1,33 +1,77 @@
 // To compile this project with Arduino IDE change sketchbook to <Project>/firmware
 
-#include <EEPROM.h>
 #include <Wire.h>
 #include <ds3231.h>
 #include <Adafruit_SleepyDog.h>
 #include <PinChangeInterrupt.h>
 #include <sportiduino.h>
+#include <isodep.h>
+#include <avr/boot.h>
 
 // Uncomment line below to compile in DEBUG mode
 //#define DEBUG
 // You can also set debug mode by running "make debug=1 ..."
+
+// Uncomment for the station by V. Burenko: it's like PCB v1, but it has other pins, reed switch
+// connected to the supply voltage and battery voltage measurement circuit
+//#define V_BURENKO_STATION
+// You can also run "make burenko=1 ..."
+
+// Uncomment for PCB v2 with changed pins, I2C EEPROM and reed switch
+//#define PCB_V2_CUSTOM_PINS
+
+#ifdef V_BURENKO_STATION
+    #undef HW_VERS
+    #define HW_VERS     1
+#elif defined(PCB_V2_CUSTOM_PINS)
+    #undef HW_VERS
+    #define HW_VERS     2
+#endif
 
 // Set PCB version by running "make pcbv=3 ..."
 #ifndef HW_VERS
     // or change here
     #define HW_VERS     3
 #endif
-#define FW_MAJOR_VERS   10
+#define FW_MAJOR_VERS   12
 // If FW_MINOR_VERS more than MAX_FW_MINOR_VERS this is beta version HW_VERS.FW_MAJOR_VERS.0-beta.X
 // where X = (FW_MINOR_VERS - MAX_FW_MINOR_VERS)
-#define FW_MINOR_VERS   (MAX_FW_MINOR_VERS + 1)
+#define FW_MINOR_VERS   (MAX_FW_MINOR_VERS + 4)
 
 // If PCB has reed switch and you don't want RC522 powered every 25 secs uncomment option bellow 
 //#define NO_POLL_CARDS_IN_SLEEP_MODE
 // You can also run "make nopoll=1 ..."
 
-// Uncomment for BS check battery every 10 min in Sleep Mode and beep SOS if voltage < 3.5V
+// Uncomment for BS check battery every 10 min in Sleep Mode and beep SOS if voltage < 3.3V
 //#define CHECK_BATTERY_IN_SLEEP
 // You can also run "make check_battery=1 ..."
+
+// Blink battery voltage at power-up and wake-up instead of the long beep: volts, pause, tenths of a volt.
+// It works only with battery voltage measurement circuit. Comment line below to turn it off
+#define SHOW_BATTERY_VOLTAGE
+
+// Time to keep LED on before measurement of battery voltage at power-up and wake-up (milliseconds)
+#define BATTERY_LOAD_TIME 1500
+
+// Uncomment to turn on the buzzer too during this time
+//#define BATTERY_LOAD_WITH_BUZZER
+
+// Correction of measured battery voltage in mV, it depends on the MCU reference voltage.
+// Set it to (multimeter value - station value with zero correction)
+#ifndef BATTERY_VOLTAGE_CORRECTION
+    #define BATTERY_VOLTAGE_CORRECTION (-150)
+#endif
+
+// Hours in wait mode before going to sleep, if autosleep is turned on in the station settings
+#define AUTOSLEEP_HOURS 8
+
+// Wake up and stay in active mode by the reed switch.
+// Comment line below to only poll a card once, when the magnet is brought in sleep mode
+#define WAKE_UP_BY_REED_SWITCH
+
+// Uncomment to supply DS3231 only from its VBAT pin, it's always so for the station by V. Burenko.
+// Attention! On PCB v3 it's possible only if jumper JP1 connects I2C pull-up resistors to +3V3
+//#define DS3231_VBAT_ONLY
 
 //-------------------------------------------------------------------
 // HARDWARE
@@ -41,7 +85,11 @@
 #define BUZ           3
 #define LED           4
 
-#define RC522_RST     9
+#ifdef PCB_V2_CUSTOM_PINS
+    #define RC522_RST     8
+#else
+    #define RC522_RST     9
+#endif
 #define RC522_SS      10
 
 #define UART_RX       0
@@ -53,7 +101,34 @@
 // If you added battery voltage measurement circuit, reed switch or I2C EEPROM to your PCB v1 or v2
 // you only need define appropriate pins like for PCB v3
 
-#if HW_VERS == 1
+#if defined(V_BURENKO_STATION)
+    #define DS3231_VCC     5
+    #define DS3231_RST     A2
+    #define RC522_IRQ      A3
+
+    #define ADC_IN         A0
+    #define ADC_ENABLE     A1
+
+    //#define I2C_EEPROM_VCC pin_number
+    #define REED_SWITCH    7
+
+    #ifndef DS3231_VBAT_ONLY
+        #define DS3231_VBAT_ONLY
+    #endif
+#elif defined(PCB_V2_CUSTOM_PINS)
+    #define DS3231_VCC     A3
+    #define DS3231_IRQ     A2
+    #define DS3231_32K     5 // not used, reserved for future
+    #define DS3231_RST     2
+
+    #define RC522_IRQ      9
+
+    #define ADC_IN         A0
+    #define ADC_ENABLE     A1
+
+    #define I2C_EEPROM_VCC 6
+    #define REED_SWITCH    7
+#elif HW_VERS == 1
     #define DS3231_VCC     5
     #define DS3231_RST     A0
     #define RC522_IRQ      6
@@ -96,24 +171,32 @@
     #error Unknown HW_VERS
 #endif
 
+#ifdef DS3231_VBAT_ONLY
+    #define DS3231_VCC_ON  LOW
+#else
+    #define DS3231_VCC_ON  HIGH
+#endif
+
 //-------------------------------------------------------------------
 
 struct __attribute__((packed)) Configuration {
     uint8_t stationNumber;
 // Active Mode duration
 //    (xxx) - 2^(bit2:bit0) hours in Active Mode (1 - 32 hours)
-//    (110) - always be in Active Mode (check card in 0.25 second period)
-//    (111) - always be in Wait Mode (check card in 1 second period)
+//    (110) - always be in Active Mode (check card in 0.5 second period)
+//    (111) - always be in Wait Mode (check card in 2 second period)
     uint8_t activeModeDuration: 3;
-    uint8_t checkStartFinish: 1; // Check start/finish station marks on a participant card
+    uint8_t checkNoPunchesBeforeStart: 1; // Check no punches on a participant card at start station
     uint8_t checkCardInitTime: 1; // Check init time of a participant card
-    uint8_t autosleep: 1; // Go to Sleep Mode after AUTOSPEEP_TIME milliseconds in Wait Mode
-    uint8_t fastMark: 1; // Fast mark mode
-    uint8_t _reserved1: 1;
+    uint8_t autosleep: 1; // Go to Sleep Mode after AUTOSLEEP_TIME milliseconds in Wait Mode
+    uint8_t oldFastPunchMode: 1; // Deprecated
+    uint8_t enableFastPunchForCard: 1; // Enable fast punch for card when clear
     uint8_t antennaGain: 3;
     uint8_t _reserved2: 5;
     uint8_t password[3];
 };
+
+uint8_t ntagAuthPassword[4];
 
 
 #ifdef I2C_EEPROM_VCC
@@ -123,21 +206,24 @@ struct __attribute__((packed)) Configuration {
 
 #define UNKNOWN_PIN 0xFF
 
-// 31 days = 2678400 (seconds)
-#define CARD_EXPIRE_TIME 2678400L
+// 194.18 days after card initialization or clearing the new punches will have incorrect time
+const uint32_t CARD_EXPIRE_TIME = 180UL*24*3600;  // 180 days
 
 #define EEPROM_CONFIG_ADDR  0x3EE
+#define EEPROM_AUTH_PASSWORD_ADDR  0x3E2  // EEPROM_CONFIG_ADDR - sizeof(Configuration)*3
 
-#define MAX_CARD_NUM_TO_LOG 4000
+#define LOG_RECORD_SIZE 8  // bytes
+const uint16_t I2C_EEPROM_MEMORY_SIZE = (uint16_t)32*1024;  // bytes
+const uint16_t MAX_LOG_RECORDS = I2C_EEPROM_MEMORY_SIZE/LOG_RECORD_SIZE;
 
 // Poll time in active mode (milliseconds)
-#define MODE_ACTIVE_CARD_CHECK_PERIOD     250
+#define MODE_ACTIVE_CARD_CHECK_PERIOD     500
 // Poll time in wait mode (milliseconds)
-#define MODE_WAIT_CARD_CHECK_PERIOD       1000
+#define MODE_WAIT_CARD_CHECK_PERIOD       2000
 // Poll time in sleep mode (milliseconds)
 #define MODE_SLEEP_CARD_CHECK_PERIOD      25000
 
-const uint32_t AUTOSPEEP_TIME = 48UL*3600*1000;
+const uint32_t AUTOSLEEP_TIME = AUTOSLEEP_HOURS*3600UL*1000;
 
 #define MODE_ACTIVE   0
 #define MODE_WAIT     1
@@ -146,10 +232,11 @@ const uint32_t AUTOSPEEP_TIME = 48UL*3600*1000;
 // It would be better to have MODE_WAIT as default
 // If station resets on competition and default 
 // mode is SLEEP in this case the participant can't
-// do mark fast
+// do punch fast
 #define DEFAULT_MODE                    MODE_WAIT
 #define DEFAULT_STATION_NUM             CHECK_STATION_NUM
-#define DEFAULT_ACTIVE_MODE_DURATION    1 // 2 hours
+#define DEFAULT_ACTIVE_MODE_DURATION    1  // 2 hours
+#define DEFAULT_ALARM_TIME              946684800  // 2000-01-01 00:00:00
 
 #define SETTINGS_ALWAYS_ACTIVE          0x06
 #define SETTINGS_ALWAYS_WAIT            0x07
@@ -158,6 +245,7 @@ const uint32_t AUTOSPEEP_TIME = 48UL*3600*1000;
 
 #define SERIAL_FUNC_READ_INFO       0xF0
 #define SERIAL_FUNC_WRITE_SETTINGS  0xF1
+#define SERIAL_FUNC_ERASE_LOG       0xF2
 
 #define SERIAL_RESP_STATUS          0x01
 #define SERIAL_RESP_INFO            0x02
@@ -168,6 +256,28 @@ const uint32_t AUTOSPEEP_TIME = 48UL*3600*1000;
 #define SERIAL_ERROR_SIZE           0x03
 #define SERIAL_ERROR_PWD            0x04
 
+// Commands from a phone without master cards.
+// The phone emulates a card (Android HCE), the station selects the application and asks what to do
+#define PHONE_PROTO_VERSION         1
+
+#define PHONE_CLA                   0x80
+#define PHONE_INS_GET_COMMAND       0x10
+#define PHONE_INS_RESULT            0x20
+#define PHONE_INS_LOG               0x30
+
+#define PHONE_OK                    0x00
+#define PHONE_ERROR_PWD             0x01
+#define PHONE_ERROR_UNKNOWN_COMMAND 0x02
+#define PHONE_ERROR_RTC             0x03
+#define PHONE_ERROR_NO_LOG          0x04
+#define PHONE_ERROR_PARAM           0x05
+
+#define PHONE_LOG_RECORD_SIZE       6  // card number (2 bytes) and timestamp (4 bytes)
+#define PHONE_LOG_RECORDS_IN_APDU   9
+
+// F0 "SPORTIDUINO" 01
+const uint8_t PHONE_APP_ID[] PROGMEM = {0xF0, 'S', 'P', 'O', 'R', 'T', 'I', 'D', 'U', 'I', 'N', 'O', 0x01};
+
 //--------------------------------------------------------------------
 // VARIABLES  
 
@@ -176,21 +286,21 @@ uint32_t workTimer = 0;
 uint16_t sleepCount = 0;
 Configuration config;
 uint8_t mode = DEFAULT_MODE;
+uint16_t activeModePollPeriod = MODE_ACTIVE_CARD_CHECK_PERIOD;
 Rfid rfid;
 SerialProtocol serialProto;
 // date/time
-ts t;
-// We need this variable because DS321 doesn't have Year for Alarms
-int16_t alarmYear = 2021;
-// We need this variable because DS321 doesn't have Month for Alarms
-uint8_t alarmMonth = 1;
-// To support wakeup on hw v1
-uint32_t alarmTimestamp = 0;
+static ts t;
+uint32_t alarmTimestamp = DEFAULT_ALARM_TIME;
 // This flag is true when it's DS3231 interrupt
 uint8_t rtcAlarmFlag = 0;
 uint8_t reedSwitchFlag = 0;
 // It's true if there are data from UART in sleep mode
 uint8_t serialWakeupFlag = 0;
+uint16_t logNextRecordAddress = 0;
+
+// Arduino IDE inserts function prototypes before the first function, so the type should be known there
+struct PhoneLink;
 
 //--------------------------------------------------------------------
 // FUNCTIONS
@@ -200,6 +310,7 @@ inline void beep(uint16_t ms, uint8_t n) { beep_w(LED, BUZ, BUZZER_FREQUENCY, ms
 
 inline void beepOk()                    { beep(500, 1); }
 
+inline void beepRtcError()              { beep(80, 2); }
 inline void beepTimeError()             { beep(100, 3); }
 inline void beepPassError()             { beep(100, 4); }
 
@@ -208,8 +319,8 @@ inline void beepBatteryOk()             { beep(1000, 1); }
 
 inline void beepCardCheckOk()           { beepOk(); }
 
-inline void beepCardMarkWritten()       { beepOk(); }
-inline void beepCardMarkAlreadyWritten(){ beep(250, 2); }
+inline void beepCardPunchWritten()        { beepOk(); }
+inline void beepCardPunchAlreadyWritten() { beep(250, 2); }
 
 inline void beepCardClearOk()           { beepOk(); }
 
@@ -249,39 +360,46 @@ void rtcAlarmIrq();
 bool checkCardInitTime();
 void checkParticipantCard();
 void processSerial();
-void serialFuncReadInfo(byte *data, byte dataSize);
+void serialFuncReadInfo(byte dataSize);
 void serialFuncWriteSettings(byte *data, byte dataSize);
+void serialFuncEraseLog();
 void serialRespStatus(uint8_t code);
 void wakeupByUartRx();
-uint8_t getPinMode(uint8_t pin);
 void setStationNum(uint8_t num);
 void setTime(int16_t year, uint8_t mon, uint8_t day, uint8_t hour, uint8_t mi, uint8_t sec);
 void setWakeupTime(int16_t year, uint8_t mon, uint8_t day, uint8_t hour, uint8_t mi, uint8_t sec);
 void sleep(uint16_t ms);
 void setMode(uint8_t newMode);
-void writeMarkToLog(uint16_t num);
-void clearMarkLog();
-uint16_t getMarkLogEnd();
+void setModeIfAllowed(uint8_t newMode);
+void clearPunchLog();
+void i2cEepromInit();
+uint16_t i2cEepromReadCardNumber(uint16_t address);
 void i2cEepromWritePunch(uint16_t cardNum);
-uint32_t i2cEepromReadPunch(uint16_t cardNum);
+bool i2cEepromReadRecord(uint16_t address, uint16_t *cardNum, uint32_t *timestamp);
 void i2cEepromErase();
 void processRfid();
 uint16_t measureBatteryVoltage(bool silent = false);
 uint8_t batteryVoltageToByte(uint16_t voltage);
 bool checkBattery(bool beepEnabled = false);
+void blinkVoltage(uint16_t voltage);
+void checkRtc();
 void processCard();
-void processMasterCard(uint8_t *pageInitData);
-void processTimeMasterCard(byte *data, byte dataSize);
-void processStationMasterCard(byte *data, byte dataSize);
-void processSleepMasterCard(byte *data, byte dataSize);
-void processBackupMasterCard(byte *data, byte dataSize);
-void processBackupMasterCardWithTimestamps(byte *data, byte dataSize);
-void processSettingsMasterCard(byte *data, byte dataSize);
-void processGetInfoMasterCard(byte *data, byte dataSize);
+void processPhone();
+void processMasterCard(uint8_t pageInitData[]);
+void processTimeMasterCard(byte *data);
+void processStationMasterCard(byte *data);
+void processSleepMasterCard(byte *data);
+void processBackupMasterCardWithTimestamps(byte *data);
+void processSettingsMasterCard(byte *data);
+void processPasswordMasterCard(byte *data);
+void processAuthPasswordMasterCard(byte *data);
+void processStateMasterCard();
 void processParticipantCard(uint16_t cardNum);
-bool writeMarkToParticipantCard(uint8_t newPage);
+bool writePunchToParticipantCard(uint8_t newPage, bool fastPunch);
 void clearParticipantCard();
 void checkParticipantCard();
+void storeConfig();
+void storeAuthPassword();
 
 // Note: DS3231 works by UTC time!
 
@@ -294,7 +412,13 @@ void setup() {
     pinMode(BUZ, OUTPUT);
     pinMode(RC522_RST, OUTPUT);
     pinMode(RC522_SS, OUTPUT);
+#ifdef V_BURENKO_STATION
+    // This pin is kept low on this station
+    pinMode(RC522_IRQ, OUTPUT);
+    digitalWrite(RC522_IRQ, LOW);
+#else
     pinMode(RC522_IRQ, INPUT_PULLUP);
+#endif
     pinMode(DS3231_VCC, OUTPUT);
 #ifdef DS3231_IRQ
     pinMode(DS3231_IRQ, INPUT);
@@ -303,14 +427,22 @@ void setup() {
     pinMode(DS3231_32K, INPUT_PULLUP);
 #endif
 #ifdef REED_SWITCH
+#ifdef V_BURENKO_STATION
+    // Reed switch is connected to the supply voltage and pulled down by hardware
+    pinMode(REED_SWITCH, INPUT);
+#else
     pinMode(REED_SWITCH, INPUT_PULLUP);
+#endif
 #endif
 #if defined(ADC_IN) && defined(ADC_ENABLE)
     pinMode(ADC_IN, INPUT);
     pinMode(ADC_ENABLE, INPUT);
 #endif
 
-#if HW_VERS > 1
+#ifdef V_BURENKO_STATION
+    pinMode(DS3231_RST, OUTPUT);
+    digitalWrite(DS3231_RST, LOW);
+#elif HW_VERS > 1
     pinMode(DS3231_RST, INPUT); // if set as pull_up it takes additional supply current
 #else
     // not connected in v1
@@ -320,7 +452,7 @@ void setup() {
     digitalWrite(LED, LOW);
     digitalWrite(BUZ, LOW);
     digitalWrite(RC522_RST, LOW);
-    digitalWrite(DS3231_VCC, HIGH);
+    digitalWrite(DS3231_VCC, DS3231_VCC_ON);
     delay(5);
     // initialize I2C
     Wire.begin();
@@ -328,25 +460,21 @@ void setup() {
     // Reset all interrupts and disable 32 kHz output
     DS3231_set_addr(DS3231_STATUS_ADDR, 0);
     DS3231_init(DS3231_INTCN | DS3231_A1IE);
-    memset(&t, 0, sizeof(t));
-    // Check current time
-    DS3231_get(&t);
-    if(t.year < 2017) {
-        beepTimeError();
-    }
+    checkRtc();
 
 #ifdef DS3231_IRQ
     // Config DS3231 interrupts
-    attachPCINT(digitalPinToPCINT(DS3231_IRQ), rtcAlarmIrq, FALLING);
+    attachPCINT(digitalPinToPCINT(DS3231_IRQ), rtcAlarmIrq, CHANGE);
 #endif
     
 #ifdef REED_SWITCH
-    attachPCINT(digitalPinToPCINT(REED_SWITCH), reedSwitchIrq, FALLING);
+    attachPCINT(digitalPinToPCINT(REED_SWITCH), reedSwitchIrq, CHANGE);
     disablePCINT(digitalPinToPCINT(REED_SWITCH));
 #endif
 
     // Read settings from EEPROM
-    readConfig(&config, sizeof(Configuration), EEPROM_CONFIG_ADDR);
+    readConfig((uint8_t*)&config, sizeof(Configuration), EEPROM_CONFIG_ADDR);
+    readConfig(ntagAuthPassword, 4, EEPROM_AUTH_PASSWORD_ADDR);
 
     if(config.stationNumber == 0 || config.stationNumber == 0xff ||
        config.antennaGain > MAX_ANTENNA_GAIN || config.antennaGain < MIN_ANTENNA_GAIN) {
@@ -355,25 +483,42 @@ void setup() {
         config.stationNumber = DEFAULT_STATION_NUM;
         config.antennaGain = DEFAULT_ANTENNA_GAIN;
         config.activeModeDuration = DEFAULT_ACTIVE_MODE_DURATION;
-        config.password[0] = config.password[1] = config.password[2] = 0;
-        writeConfig(&config, sizeof(Configuration), EEPROM_CONFIG_ADDR);
+        storeConfig();
+        memset(ntagAuthPassword, 0xFF, 4);
+        storeAuthPassword();
 #ifdef USE_I2C_EEPROM
         i2cEepromErase();
-#else
-        clearMarkLog();
 #endif
     }
 
-    setMode(DEFAULT_MODE);
+    setModeIfAllowed(DEFAULT_MODE);
   
     serialProto.init(SERIAL_MSG_START);
     rfid.init(RC522_SS, RC522_RST, config.antennaGain);
+    rfid.setAuthPassword(ntagAuthPassword);
 
     delay(500);
+
+#ifdef USE_I2C_EEPROM
+    i2cEepromInit();
+#endif
     
     checkBattery(true);
 
     Watchdog.enable(8000);
+}
+
+void wakeupIfNeed() {
+    if(alarmTimestamp > DEFAULT_ALARM_TIME) {
+        if(!DS3231_get(&t)) {
+            return;
+        }
+        if(t.unixtime >= alarmTimestamp) {
+            // Reset alarm timestamp to prevent wake-up after autosleep
+            alarmTimestamp = DEFAULT_ALARM_TIME;
+            setModeIfAllowed(MODE_ACTIVE);
+        }
+    }
 }
 
 void loop() {
@@ -383,21 +528,16 @@ void loop() {
     if(rtcAlarmFlag) {
         rtcAlarmFlag = 0;
         DS3231_clear_a1f();
-
-        DS3231_get(&t);
-        // DS3231 doesn't support year & month in alarm
-        // so it's implemented on MCU side
-        if(t.year == alarmYear && t.mon == alarmMonth) {
-            setMode(MODE_ACTIVE);
-        }
+        wakeupIfNeed();
+    } else if(mode == MODE_SLEEP) {
+        // if HV version is 1 or RTC alarm didn't occur
+        wakeupIfNeed();
     }
 
-    // automatic wake-up at competition start implementation for hw v1
-
-#if HW_VERS == 1
-    DS3231_get(&t);
-    if(t.unixtime >= alarmTimestamp && (alarmTimestamp - t.unixtime) < 60) {
-        setMode(MODE_ACTIVE);
+#if defined(REED_SWITCH) && defined(WAKE_UP_BY_REED_SWITCH)
+    // The interrupt is enabled only in sleep mode
+    if(reedSwitchFlag) {
+        setModeIfAllowed(MODE_ACTIVE);
     }
 #endif
 
@@ -406,7 +546,7 @@ void loop() {
     // process mode
     switch(mode) {
         case MODE_ACTIVE:
-            sleep(MODE_ACTIVE_CARD_CHECK_PERIOD);
+            sleep(activeModePollPeriod);
 
 #ifdef DEBUG
             digitalWrite(LED,HIGH);
@@ -415,9 +555,10 @@ void loop() {
             if(config.activeModeDuration == SETTINGS_ALWAYS_ACTIVE) {
                   workTimer = 0;
             } else if(workTimer >= (1<<(uint32_t)config.activeModeDuration)*3600000UL) {
-                setMode(MODE_WAIT);
+                setModeIfAllowed(MODE_WAIT);
             }
             break;
+
         case MODE_WAIT:
             sleep(MODE_WAIT_CARD_CHECK_PERIOD);
 
@@ -429,16 +570,17 @@ void loop() {
                 workTimer = 0;
             }
 
-            if(config.autosleep && workTimer > AUTOSPEEP_TIME) {
-                setMode(MODE_SLEEP);
+            if(config.autosleep && workTimer > AUTOSLEEP_TIME) {
+                setModeIfAllowed(MODE_SLEEP);
             }
             break;
+
         case MODE_SLEEP:
         default:
 #if defined(CHECK_BATTERY_IN_SLEEP) && defined(ADC_IN) && defined(ADC_ENABLE)
             if(sleepCount % 20 == 0) {
                 uint16_t voltage = measureBatteryVoltage(true);
-                if (voltage < 3500) {
+                if (voltage < 3300) {
                     beepSos();
                 }
             }
@@ -458,32 +600,6 @@ void loop() {
     processSerial();
 }
 
-uint8_t getPinMode(uint8_t pin) {
-    uint8_t bit = digitalPinToBitMask(pin);
-    uint8_t port = digitalPinToPort(pin);
-
-    // I don't see an option for mega to return this, but whatever...
-    if(NOT_A_PIN == port) return UNKNOWN_PIN;
-
-    // Is there a bit we can check?
-    if(0 == bit) return UNKNOWN_PIN;
-
-    // Is there only a single bit set?
-    if(bit & (bit - 1)) return UNKNOWN_PIN;
-
-    volatile uint8_t *reg, *out;
-    reg = portModeRegister(port);
-    out = portOutputRegister(port);
-
-    if(*reg & bit) {
-        return OUTPUT;
-    } else if(*out & bit) {
-        return INPUT_PULLUP;
-    } else {
-        return INPUT;
-    }
-}
-
 void setNewConfig(Configuration *newConfig) {
     if(newConfig->stationNumber == 0) {
         newConfig->stationNumber = config.stationNumber;
@@ -493,7 +609,7 @@ void setNewConfig(Configuration *newConfig) {
     }
 
     memcpy(&config, newConfig, sizeof(Configuration));
-    writeConfig(&config, sizeof(Configuration), EEPROM_CONFIG_ADDR);
+    storeConfig();
 }
 
 void setStationNum(uint8_t num) {
@@ -504,31 +620,41 @@ void setStationNum(uint8_t num) {
     config.stationNumber = num;
 }
 
-void setTime(int16_t year, uint8_t mon, uint8_t day, uint8_t hour, uint8_t mi, uint8_t sec) {
+void setTime(int16_t year, uint8_t month, uint8_t day, uint8_t hour, uint8_t minute, uint8_t second) {
     memset(&t, 0, sizeof(t));
 
-    t.mon = mon;
     t.year = year;
+    t.mon = month;
     t.mday = day;
     t.hour = hour;
-    t.min = mi;
-    t.sec = sec;
+    t.min = minute;
+    t.sec = second;
 
     DS3231_set(t);  
 }
 
-void setWakeupTime(int16_t year, uint8_t mon, uint8_t day, uint8_t hour, uint8_t mi, uint8_t sec) {
+void setWakeupTime(int16_t year, uint8_t month, uint8_t day, uint8_t hour, uint8_t minute, uint8_t second) {
     uint8_t flags[5] = {0,0,0,0,0};
+    DS3231_get(&t);
+    uint32_t currentTimestamp = t.unixtime;
     memset(&t, 0, sizeof(t));
-    alarmMonth = t.mon = mon;
-    alarmYear = t.year = year;
+    t.year = year;
+    t.mon = month;
     t.mday = day;
     t.hour = hour;
-    t.min = mi;
-    t.sec = sec;
+    t.min = minute;
+    t.sec = second;
     alarmTimestamp = get_unixtime(t);
+    if(alarmTimestamp < currentTimestamp) {
+        alarmTimestamp = DEFAULT_ALARM_TIME;
+        t.mday = 1;
+        t.hour = 0;
+        t.min = 0;
+        t.sec = 0;
+    }
 
     DS3231_clear_a1f();
+    // Set alarm
     DS3231_set_a1(t.sec, t.min, t.hour, t.mday, flags);
 }
 
@@ -596,7 +722,7 @@ void sleep(uint16_t ms) {
     // no need this interrupt anymore
     detachPCINT(digitalPinToPCINT(UART_RX));
     // Resolve issue #61
-    digitalWrite(DS3231_VCC, HIGH);
+    digitalWrite(DS3231_VCC, DS3231_VCC_ON);
     serialWakeupFlag = 0;
     serialProto.begin();
     Wire.begin();
@@ -607,57 +733,60 @@ void setMode(uint8_t newMode) {
         sleepCount = 0;
     } else {
         if(mode == MODE_SLEEP) {
+            // Wake up
+            checkRtc();
             checkBattery(true);
         }
     }
+    if(newMode != MODE_ACTIVE) {
+        activeModePollPeriod = MODE_ACTIVE_CARD_CHECK_PERIOD;
+    }
     mode = newMode;
     workTimer = 0;
+}
 
+void setModeIfAllowed(uint8_t newMode) {
     // Check mode with settings
     if(config.activeModeDuration == SETTINGS_ALWAYS_WAIT) {
-        mode = MODE_WAIT;
+        setMode(MODE_WAIT);
     } else if(config.activeModeDuration == SETTINGS_ALWAYS_ACTIVE) {
-        mode = MODE_ACTIVE;
+        setMode(MODE_ACTIVE);
+    } else {
+        setMode(newMode);
     }
-}
-
-void writeMarkToLog(uint16_t num) {
-    if(num > MAX_CARD_NUM_TO_LOG) {
-        return;
-    }
-    
-#ifdef USE_I2C_EEPROM
-    i2cEepromWritePunch(num);
-#else
-    uint16_t byteAdr = num/8;
-    uint16_t bitAdr = num%8;
-    uint8_t eepromByte = EEPROM.read(byteAdr);
-    bitSet(eepromByte, bitAdr);
-    EEPROM.write(byteAdr, eepromByte);
-#endif
-}
-
-void clearMarkLog() {
-    uint16_t endAdr = getMarkLogEnd();
-    
-    for (uint16_t a = 0; a <= endAdr; a++) {
-        Watchdog.reset();
-        EEPROM.write(a,0);
-        delay(2);
-    }
-}
-
-uint16_t getMarkLogEnd() {
-    uint16_t endAdr = MAX_CARD_NUM_TO_LOG/8;
-    
-    if(endAdr > 1000) {
-        endAdr = 1000;
-    }
-
-    return endAdr;
 }
 
 #ifdef USE_I2C_EEPROM
+void i2cEepromInit() {
+    pinMode(I2C_EEPROM_VCC, OUTPUT);
+    // Power on I2C EEPROM
+    digitalWrite(I2C_EEPROM_VCC, HIGH);
+    digitalWrite(LED, HIGH);
+    delay(1);
+
+    for(uint16_t i = 0; i < MAX_LOG_RECORDS; ++i) {
+        uint16_t address = i*LOG_RECORD_SIZE;
+        uint16_t cardNum = i2cEepromReadCardNumber(address);
+        if(cardNum == 0) {
+            logNextRecordAddress = address;
+            break;
+        }
+    }
+
+    digitalWrite(LED, LOW);
+    digitalWrite(I2C_EEPROM_VCC, LOW);
+    delay(100);
+}
+
+void i2cEepromEraseRecord(uint16_t address) {
+    Wire.beginTransmission(I2C_EEPROM_ADDRESS);
+    Wire.write(address >> 8);
+    Wire.write(address & 0xff);
+    Wire.write(0);
+    Wire.write(0);
+    Wire.endTransmission();
+}
+
 void i2cEepromWritePunch(uint16_t cardNum) {
     pinMode(I2C_EEPROM_VCC, OUTPUT);
     // Power on I2C EEPROM
@@ -666,56 +795,84 @@ void i2cEepromWritePunch(uint16_t cardNum) {
 
     DS3231_get(&t);
     uint32_t timestamp = t.unixtime;
-    uint16_t recordAddress = (cardNum - 1)*4;
-    for(uint8_t i = 0; i < 4; ++i) {
-        Wire.beginTransmission(I2C_EEPROM_ADDRESS);
-        Wire.write((recordAddress + i) >> 8);
-        Wire.write((recordAddress + i) & 0xff);
-        Wire.write((timestamp >> (8*i)) & 0xff); // little endian order
-        Wire.endTransmission();
-        delay(5);
+    uint16_t recordAddress = logNextRecordAddress;
+    if(recordAddress > I2C_EEPROM_MEMORY_SIZE - LOG_RECORD_SIZE) {
+        recordAddress = 0;
     }
+    Wire.beginTransmission(I2C_EEPROM_ADDRESS);
+    Wire.write(recordAddress >> 8);
+    Wire.write(recordAddress & 0xff);
+    Wire.write(cardNum & 0xff);
+    Wire.write(cardNum >> 8);
+    for(uint8_t i = 0; i < 4; ++i) {
+        Wire.write((timestamp >> (8*i)) & 0xff); // little endian order
+    }
+    Wire.endTransmission();
+    logNextRecordAddress = recordAddress + LOG_RECORD_SIZE;
+    if(logNextRecordAddress > I2C_EEPROM_MEMORY_SIZE - LOG_RECORD_SIZE) {
+        logNextRecordAddress = 0;
+    }
+    delay(5);
+    i2cEepromEraseRecord(logNextRecordAddress);
 
     digitalWrite(I2C_EEPROM_VCC, LOW);
 }
 
-uint32_t i2cEepromReadPunch(uint16_t cardNum) {
-    //pinMode(I2C_EEPROM_VCC, OUTPUT);
-    // Power on I2C EEPROM
-    //digitalWrite(I2C_EEPROM_VCC, HIGH);
-    //delay(1);
-
-    uint16_t recordAddress = (cardNum - 1)*4;
+bool i2cEepromReadRecord(uint16_t address, uint16_t *cardNum, uint32_t *timestamp) {
     Wire.beginTransmission(I2C_EEPROM_ADDRESS);
-    Wire.write(recordAddress >> 8);
-    Wire.write(recordAddress & 0xff);
+    Wire.write(address >> 8);
+    Wire.write(address & 0xff);
     Wire.endTransmission(false);
-    Wire.requestFrom(I2C_EEPROM_ADDRESS, 4);
+    Wire.requestFrom(I2C_EEPROM_ADDRESS, 6);
 
-    //digitalWrite(I2C_EEPROM_VCC, LOW);
-
-    uint32_t timestamp = 0;
+    if(Wire.available() < 2) {
+        return false;
+    }
+    *cardNum = Wire.read();
+    *cardNum |= (uint16_t)Wire.read() << 8;
+    *timestamp = 0;
     for(uint8_t i = 0; i < 4; ++i) {
-        if(Wire.available()) {
-            // Transform timestamp to big endian order
-            timestamp |= ((uint32_t)Wire.read() & 0xff) << (8*i);
+        if(!Wire.available()) {
+            return false;
         }
+        // Transform timestamp to big endian order
+        *timestamp |= ((uint32_t)Wire.read() & 0xff) << (8*i);
     }
 
-    return timestamp;
+    return true;
+}
+
+uint16_t i2cEepromReadCardNumber(uint16_t address) {
+    Wire.beginTransmission(I2C_EEPROM_ADDRESS);
+    Wire.write(address >> 8);
+    Wire.write(address & 0xff);
+    Wire.endTransmission(false);
+    Wire.requestFrom(I2C_EEPROM_ADDRESS, 2);
+
+    if(Wire.available() < 2) {
+        return 0;
+    }
+    uint16_t cardNum = Wire.read();
+    cardNum |= (uint16_t)Wire.read() << 8;
+    return cardNum;
 }
 
 void i2cEepromErase() {
     pinMode(I2C_EEPROM_VCC, OUTPUT);
     digitalWrite(I2C_EEPROM_VCC, HIGH);
+    digitalWrite(LED, HIGH);
     delay(1);
 
     const uint8_t pageSize = 32;
-    const uint16_t lastAddress = (uint16_t)MAX_CARD_NUM_TO_LOG*4/pageSize;
-    for(uint16_t i = 0; i < lastAddress; ++i) {
-        digitalWrite(LED, HIGH);
-
+    const uint16_t nPages = I2C_EEPROM_MEMORY_SIZE/pageSize;
+    for(uint16_t i = 0; i < nPages; ++i) {
         Watchdog.reset();
+
+        if(i % 32 == 0) {
+            digitalWrite(LED, HIGH);
+        } else if(i % 16 == 0) {
+            digitalWrite(LED, LOW);
+        }
 
         Wire.beginTransmission(I2C_EEPROM_ADDRESS);
         uint16_t pageAddress = i*pageSize;
@@ -726,34 +883,41 @@ void i2cEepromErase() {
             Watchdog.reset();
         }
         Wire.endTransmission();
-
-        digitalWrite(LED, LOW);
-
         delay(5);
     }
-
+    digitalWrite(LED, LOW);
     digitalWrite(I2C_EEPROM_VCC, LOW);
 }
 #endif
 
 #if defined(ADC_IN) && defined(ADC_ENABLE)
 uint16_t measureBatteryVoltage(bool silent) {
+    DEBUG_PRINTLN(F("measureBatteryVoltage"));
     analogReference(INTERNAL);
     pinMode(ADC_ENABLE, OUTPUT);
     digitalWrite(ADC_ENABLE, LOW);
     pinMode(ADC_IN, INPUT);
     ADCSRA |= bit(ADEN);
 
+    DEBUG_PRINTLN(F("delay"));
     if (silent) {
-        delay(500);
+        delay(100);
     } else {
         // Turn on led to increase current
         digitalWrite(LED, HIGH);
+#ifdef BATTERY_LOAD_WITH_BUZZER
+        if(BUZZER_FREQUENCY > 0) {
+            tone(BUZ, BUZZER_FREQUENCY);
+        } else {
+            digitalWrite(BUZ, HIGH);
+        }
+#endif
 
         Watchdog.reset();
-        delay(3000);
+        delay(BATTERY_LOAD_TIME);
     }
 
+    DEBUG_PRINTLN(F("measure"));
     // Drop first measure, it's wrong
     analogRead(ADC_IN);
 
@@ -767,12 +931,19 @@ uint16_t measureBatteryVoltage(bool silent) {
 
     if (!silent) {
         digitalWrite(LED, LOW);
+#ifdef BATTERY_LOAD_WITH_BUZZER
+        noTone(BUZ);
+        digitalWrite(BUZ, LOW);
+#endif
     }
+    DEBUG_PRINT(F("value: "));
+    DEBUG_PRINTLN(value);
     pinMode(ADC_ENABLE, INPUT);
-    const uint32_t R_HIGH = 270000; // Ohm
-    const uint32_t R_LOW = 68000; // Ohm
+    const uint32_t R_HIGH = 270000; // ohm
+    const uint32_t R_LOW = 68000; // ohm
     const uint32_t k = 1100*(R_HIGH + R_LOW)/R_LOW;
-    return value*k/1023;
+    const int32_t voltage = (int32_t)(value*k/1023) + BATTERY_VOLTAGE_CORRECTION;
+    return voltage > 0 ? voltage : 0;
 }
 #endif
 
@@ -822,9 +993,30 @@ uint8_t batteryVoltageToByte(uint16_t voltage) {
     return voltage/20;
 }
 
+void blinkLed(uint8_t n) {
+    for(uint8_t i = 0; i < n; ++i) {
+        Watchdog.reset();
+        digitalWrite(LED, HIGH);
+        delay(200);
+        digitalWrite(LED, LOW);
+        delay(200);
+    }
+}
+
+// For example, 3.8 V is 3 blinks, pause, 8 blinks
+void blinkVoltage(uint16_t voltage) {
+    Watchdog.reset();
+    delay(750);
+    blinkLed(voltage/1000);
+    Watchdog.reset();
+    delay(750);
+    blinkLed(voltage%1000/100);
+    Watchdog.reset();
+}
+
 bool checkBattery(bool beepEnabled) {
 #if defined(ADC_IN) && defined(ADC_ENABLE)
-    uint16_t voltage = measureBatteryVoltage();
+    uint16_t voltage = measureBatteryVoltage(not beepEnabled);
     const uint16_t minVoltage = 3600;
 #else
     uint16_t voltage = measureVcc();
@@ -836,7 +1028,11 @@ bool checkBattery(bool beepEnabled) {
 
     if(voltage > minVoltage) {
         if(beepEnabled) {
+#if defined(SHOW_BATTERY_VOLTAGE) && defined(ADC_IN) && defined(ADC_ENABLE)
+            blinkVoltage(voltage);
+#else
             beepBatteryOk();
+#endif
         }
         return true;
     }
@@ -847,20 +1043,52 @@ bool checkBattery(bool beepEnabled) {
     return false;
 }
 
+void checkRtc() {
+    if(!DS3231_get(&t)) {
+        // DS3231 broken or not connected
+        beepRtcError();
+        return;
+    }
+    // Check current time
+    if(t.year < 2025) {
+        beepTimeError();
+        if(t.unixtime == 0) {
+            setTime(2000, 1, 1, 0, 0, 0);
+        }
+    }
+}
+
 void processRfid() {
 #if defined(REED_SWITCH) && defined(NO_POLL_CARDS_IN_SLEEP_MODE)
     if(mode == MODE_SLEEP && !reedSwitchFlag) {
         return;
     }
 #endif
+
+    // Visual feedback to display rfid works via reed switch
+    if(mode == MODE_SLEEP && reedSwitchFlag) {
+        digitalWrite(LED, HIGH);
+    }
+
     reedSwitchFlag = 0;
 
     rfid.begin(config.antennaGain);
     processCard();
     rfid.end();
+
+    if(mode == MODE_SLEEP) {
+        digitalWrite(LED, LOW);
+
+        // Clear uid to process it more than once in sleep mode
+        rfid.clearLastCardUid();
+    }
 }
     
 void processCard() {
+    if(rfid.isIsoDepDetected()) {
+        processPhone();
+        return;
+    }
     if(!rfid.isNewCardDetected()) {
         return;
     }
@@ -868,6 +1096,7 @@ void processCard() {
     memset(pageData, 0, sizeof(pageData));
     
     if(!rfid.cardPageRead(CARD_PAGE_INIT, pageData)) {
+        DEBUG_PRINTLN(F("PAGE_INIT read failed"));
         return;
     }
     // Check the card role
@@ -875,7 +1104,17 @@ void processCard() {
         // This is a master card
         processMasterCard(pageData);
     } else {
-        setMode(MODE_ACTIVE);
+        setModeIfAllowed(MODE_ACTIVE);
+
+        uint16_t cardNum = pageData[0];
+        cardNum <<= 8;
+        cardNum |= pageData[1];
+
+        // Check that this is indeed a Sportiduino participant card (version between 4 and 30)
+        if (cardNum == 0 || pageData[2] != 0 || pageData[3] < 4 || 30 < pageData[3]) {
+            return;
+        }
+
         // Process a participant card
         switch(config.stationNumber) {
             case CLEAR_STATION_NUM:
@@ -885,19 +1124,17 @@ void processCard() {
                 checkParticipantCard();
                 break;
             default:
-                uint16_t cardNum = pageData[0];
-                cardNum <<= 8;
-                cardNum |= pageData[1];
                 processParticipantCard(cardNum);
                 break;
         }
     }
 }
 
-void processMasterCard(uint8_t *pageInitData) {
-    // Don't change mode if it's the get info card
-    if(pageInitData[1] != MASTER_CARD_GET_INFO) {
-        setMode(MODE_ACTIVE);
+void processMasterCard(uint8_t pageInitData[]) {
+    // Don't change mode for some types of cards
+    if(pageInitData[1] != MASTER_CARD_STATE
+            && pageInitData[1] != MASTER_CARD_SLEEP) {
+        setModeIfAllowed(MODE_ACTIVE);
     }
 
     byte masterCardData[16];
@@ -922,26 +1159,30 @@ void processMasterCard(uint8_t *pageInitData) {
 
     switch(masterCardData[1]) {
         case MASTER_CARD_SET_TIME:
-            processTimeMasterCard(masterCardData, sizeof(masterCardData));
+            processTimeMasterCard(masterCardData);
             break;
         case MASTER_CARD_SET_NUMBER:
-            processStationMasterCard(masterCardData, sizeof(masterCardData));
+            processStationMasterCard(masterCardData);
             break;
         case MASTER_CARD_SLEEP:
-            processSleepMasterCard(masterCardData, sizeof(masterCardData));
+            processSleepMasterCard(masterCardData);
             break;
         case MASTER_CARD_READ_BACKUP:
 #ifdef USE_I2C_EEPROM
-            processBackupMasterCardWithTimestamps(masterCardData, sizeof(masterCardData));
-#else
-            processBackupMasterCard(masterCardData, sizeof(masterCardData));
+            processBackupMasterCardWithTimestamps(masterCardData);
 #endif
             break;
         case MASTER_CARD_CONFIG:
-            processSettingsMasterCard(masterCardData, sizeof(masterCardData));
+            processSettingsMasterCard(masterCardData);
             break;
-        case MASTER_CARD_GET_INFO:
-            processGetInfoMasterCard(masterCardData, sizeof(masterCardData));
+        case MASTER_CARD_PASSWORD:
+            processPasswordMasterCard(masterCardData);
+            break;
+        case MASTER_CARD_STATE:
+            processStateMasterCard();
+            break;
+        case MASTER_CARD_AUTH_PASSWORD:
+            processAuthPasswordMasterCard(masterCardData);
             break;
         default:
             beepMasterCardReadError();
@@ -953,35 +1194,26 @@ void deinitCard() {
     rfid.cardPageErase(CARD_PAGE_INIT);
 }
 
-void processTimeMasterCard(byte *data, byte dataSize) {
-    if(dataSize < 16) {
-        return;
-    }
-
+void processTimeMasterCard(byte *data) {
     // Note: time is UTC
     setTime(data[9] + 2000, data[8], data[10], data[12], data[13], data[14]);
 
     deinitCard();
 
-    if(t.year < 2017) {
-        beepTimeError();
+    if(!DS3231_get(&t)) {
+        beepRtcError();
     } else {
         beepMasterCardTimeOk();
     }
 }
 
-void processStationMasterCard(byte *data, byte dataSize) {
-    if(dataSize < 16) {
-        beepMasterCardError();
-        return;
-    }
-
+void processStationMasterCard(byte *data) {
     uint8_t newNum = data[8];
 
     if(newNum > 0) {
         if(config.stationNumber != newNum) {
             setStationNum(newNum);
-            writeConfig(&config, sizeof(Configuration), EEPROM_CONFIG_ADDR);
+            storeConfig();
         }
         deinitCard();
         beepMasterCardOk();
@@ -990,152 +1222,102 @@ void processStationMasterCard(byte *data, byte dataSize) {
     }
 }
 
-void processSleepMasterCard(byte *data, byte dataSize) {
-    if(dataSize < 16) {
-        return;
-    }
+void processSleepMasterCard(byte *data) {
+    setMode(MODE_SLEEP);
 
-    // don't use setMode because it checks settings
-    // in this case we can't sleep if always work is set
-    mode = MODE_SLEEP;
-    sleepCount = 0;
-    
     // Config alarm
     setWakeupTime(data[9] + 2000, data[8], data[10], data[12], data[13], data[14]);
-    
-#ifndef USE_I2C_EEPROM
-    clearMarkLog();
-#endif
 
     beepMasterCardSleepOk();
 }
 
-void processBackupMasterCard(byte *data, byte dataSize) {
-    if(dataSize < 16) {
-        beepMasterCardError();
-        return;
-    }
-
-    data[0] = config.stationNumber;
-    data[3] = 0;
-    bool result = rfid.cardPageWrite(CARD_PAGE_INIT, data);
-
-    uint16_t eepromAdr = 0;
-    uint16_t eepromEnd = getMarkLogEnd();
-    uint8_t maxPage = rfid.getCardMaxPage();
-    for(uint8_t page = CARD_PAGE_BACKUP_START; page <= maxPage; ++page) {
-        Watchdog.reset();
-        delay(50);
-        
-        digitalWrite(LED, HIGH);
-        
-        byte pageData[4] = {0,0,0,0};
-        for(uint8_t m = 0; m < 4; m++) {
-            pageData[m] = EEPROM.read(eepromAdr);
-            eepromAdr++;
-
-            if(eepromAdr > eepromEnd) {
-                break;
-            }
-        }
-
-        result &= rfid.cardPageWrite(page, pageData);
-
-        digitalWrite(LED, LOW);
-
-        if(!result) {
-            break;
-        }
-        
-
-        if(eepromAdr > eepromEnd) {
-            break;
-        }
-    }
-
-    delay(250);
-
-    if(result) {
-        beepMasterCardOk();
-    } else {
-        beepMasterCardError();
-    }
-}
-
 #ifdef USE_I2C_EEPROM
-void processBackupMasterCardWithTimestamps(byte *data, byte dataSize) {
-    if(dataSize < 16) {
-        beepMasterCardError();
-        return;
-    }
-
-    uint8_t stationNumberFromCard = data[0];
-    uint8_t maxPage = rfid.getCardMaxPage();
-    uint16_t lastCard = 0;
-    
+void processBackupMasterCardWithTimestamps(byte *data) {
     byte pageData[4];
     memcpy(pageData, data, 4);
     pageData[0] = config.stationNumber;
-    pageData[3] = 1; // flag: have timestamps
+    pageData[3] = FW_MAJOR_VERS;
     bool result = rfid.cardPageWrite(CARD_PAGE_INIT, pageData);
 
+    uint8_t maxPage = rfid.getCardMaxPage();
+    uint8_t stationNumberFromCard = data[0];
+    uint16_t lastRecordAddressFromCard = 0xffff;
     if (stationNumberFromCard == config.stationNumber) {
-        byte pageData[4];
-        result &= rfid.cardPageRead(maxPage, pageData);
-        lastCard = pageData[0] << 8;
-        lastCard |= pageData[1];
-        lastCard >>= 4;
-        if (lastCard > 4000) {
-            lastCard = 0;
+        result &= rfid.cardPageRead(CARD_PAGE_INFO1, pageData);
+        byte lastPageData[4];
+        result &= rfid.cardPageRead(maxPage, lastPageData);
+        if (pageData[0] == 0 && pageData[1] == 0 && !pageIsEmpty(lastPageData)) {
+            lastRecordAddressFromCard = byteArrayToUint32(pageData) & 0xffff;
         }
     }
 
-    DS3231_get(&t);
-    uint32_t now = t.unixtime;
-    uint32_t from = t.unixtime - 0xfffff; // about last 12 days
-
     uint8_t page = CARD_PAGE_INFO1;
-    // Write initial timestamp (4 bytes) in first data page
-    uint32ToByteArray(from, pageData);
-    result &= rfid.cardPageWrite(page++, pageData);
+    // Clear page for lastRecordAddressFromCard
+    result &= rfid.cardPageErase(page++);
+    uint16_t lastTimestampHiHalf = 0;
 
-
+    // Power on I2C EEPROM
     digitalWrite(I2C_EEPROM_VCC, HIGH);
     delay(5);
     digitalWrite(LED, HIGH);
-    for(uint16_t cardNum = lastCard + 1; cardNum <= MAX_CARD_NUM_TO_LOG; ++cardNum) {
+    uint16_t address = logNextRecordAddress;
+    if(lastRecordAddressFromCard < I2C_EEPROM_MEMORY_SIZE) {
+        address = lastRecordAddressFromCard;
+    }
+    for(uint16_t i = 1; i <= MAX_LOG_RECORDS; ++i) {
         Watchdog.reset();
-
-        if(cardNum % 100 == 0) {
-            digitalWrite(LED, HIGH);
-        } else if(cardNum % 50 == 0) {
-            digitalWrite(LED, LOW);
-        }
-
-        uint32_t timestamp = i2cEepromReadPunch(cardNum);
-        if(timestamp < from || timestamp > now) {
-            // No timestamp for cardNum
-            continue;
-        }
-
-        if(cardNum > 4095) {
-            break;
-        }
-
-        byte timeData[4];
-        uint32ToByteArray(timestamp, timeData);
-
-        // Pack card number in first 12 bits of page
-        pageData[0] = cardNum >> 4;
-        pageData[1] = ((cardNum << 4)&0xf0) | (timeData[1]&0x0f);
-        pageData[2] = timeData[2];
-        pageData[3] = timeData[3];
-        result &= rfid.cardPageWrite(page++, pageData);
-
         if(page > maxPage) {
             break;
         }
+
+        if(i % 100 == 0) {
+            digitalWrite(LED, LOW);
+        } else if(i % 50 == 0) {
+            digitalWrite(LED, HIGH);
+        }
+
+        if(address == 0) {
+            address = I2C_EEPROM_MEMORY_SIZE;
+        }
+        address -= LOG_RECORD_SIZE;
+        uint16_t cardNum = 0;
+        uint32_t timestamp = 0;
+        if(!i2cEepromReadRecord(address, &cardNum, &timestamp)) {
+            beepMasterCardError();
+            return;
+        }
+        if(cardNum == 0) {
+            break;
+        }
+        if(cardNum == 0xffff && timestamp == 0xffffffff) {
+            // No punch
+            continue;
+        }
+        uint16_t timestampHiHalf = timestamp >> 16;
+        if(timestampHiHalf != lastTimestampHiHalf) {
+            pageData[0] = 0;
+            pageData[1] = 0;
+            pageData[2] = timestampHiHalf >> 8;
+            pageData[3] = timestampHiHalf & 0xff;
+            result &= rfid.cardPageWrite(page++, pageData);
+            if(!result || page > maxPage) {
+                break;
+            }
+            lastTimestampHiHalf = timestampHiHalf;
+        }
+
+        pageData[0] = cardNum >> 8;
+        pageData[1] = cardNum & 0xff;
+        pageData[2] = (timestamp >> 8) & 0xff;
+        pageData[3] = timestamp & 0xff;
+        result &= rfid.cardPageWrite(page++, pageData);
     }
+    // Write current address for lastRecordAddressFromCard in first data page
+    pageData[0] = 0;
+    pageData[1] = 0;
+    pageData[2] = address >> 8;
+    pageData[3] = address & 0xff;
+    result &= rfid.cardPageWrite(CARD_PAGE_INFO1, pageData);
 
     digitalWrite(LED, HIGH);
     result &= rfid.cardErase(page, maxPage);
@@ -1153,29 +1335,38 @@ void processBackupMasterCardWithTimestamps(byte *data, byte dataSize) {
 }
 #endif
 
-void processSettingsMasterCard(byte *data, byte dataSize) {
-    if(dataSize < 16) {
-        return;
-    }
-
+void processSettingsMasterCard(byte *data) {
     setNewConfig((Configuration*)&data[8]);
-
     beepMasterCardOk();
 }
 
-void processGetInfoMasterCard(byte *data, byte dataSize) {
-    if(dataSize < 16) {
-        beepMasterCardError();
-        return;
-    }  
+void processPasswordMasterCard(byte *data) {
+    config.password[0] = data[8];
+    config.password[1] = data[9];
+    config.password[2] = data[10];
+    storeConfig();
+    beepMasterCardOk();
+}
+
+void processAuthPasswordMasterCard(byte *data) {
+    memcpy(ntagAuthPassword, &data[8], 4);
+    rfid.setAuthPassword(ntagAuthPassword);
+    storeAuthPassword();
+    beepMasterCardOk();
+}
+
+void processStateMasterCard() {
+    digitalWrite(LED, HIGH);
 
 #if defined(ADC_IN) && defined(ADC_ENABLE)
     // Disable RFID to prevent bad impact on measurements
     rfid.end();
-    byte batteryByte = batteryVoltageToByte(measureBatteryVoltage());
+    digitalWrite(LED, HIGH);
+    byte batteryByte = batteryVoltageToByte(measureBatteryVoltage(true));
+    digitalWrite(LED, LOW);
     rfid.begin(config.antennaGain);
 #else
-    byte batteryByte = checkBattery();
+    byte batteryByte = checkBattery(false);
 #endif
     uint8_t page = CARD_PAGE_START;
     byte pageData[4] = {0,0,0,0};
@@ -1187,8 +1378,10 @@ void processGetInfoMasterCard(byte *data, byte dataSize) {
     pageData[3] = 0;
     bool result = rfid.cardPageWrite(page++, pageData);
 
-    // Write station config
-    result &= rfid.cardPageWrite(page++, (byte*)&config);
+    // Write first 3 bytes of station config (without password)
+    memcpy(pageData, &config, 3);
+    pageData[3] = 0;
+    result &= rfid.cardPageWrite(page++, pageData);
 
     // Write station state
     pageData[0] = batteryByte;
@@ -1200,56 +1393,351 @@ void processGetInfoMasterCard(byte *data, byte dataSize) {
     // Get actual time and date
     DS3231_get(&t);
     // Write current time and date
-    pageData[0] = t.unixtime >> 24;
-    pageData[1] = t.unixtime >> 16;
-    pageData[2] = t.unixtime >> 8;
-    pageData[3] = t.unixtime & 0xFF;
-    result &= rfid.cardPageWrite(page++, pageData);
+    result &= rfid.cardPageWrite(page++, t.unixtime);
 
     // Write wake-up time
-    memset(&t, 0, sizeof(t));
-    t.sec = bcdtodec(DS3231_get_addr(0x07));
-    t.min = bcdtodec(DS3231_get_addr(0x08));
-    t.hour = bcdtodec(DS3231_get_addr(0x09));
-    t.mday = bcdtodec(DS3231_get_addr(0x0A));
-    t.mon = alarmMonth;
-    t.year = alarmYear;
-    t.unixtime = get_unixtime(t);
-    pageData[0] = t.unixtime >> 24;
-    pageData[1] = t.unixtime >> 16;
-    pageData[2] = t.unixtime >> 8;
-    pageData[3] = t.unixtime & 0xFF;
-    result &= rfid.cardPageWrite(page++, pageData);
+    result &= rfid.cardPageWrite(page++, alarmTimestamp);
     
     Watchdog.reset();
-    delay(250);
+    delay(10);
 
     if(result) {
         beepMasterCardOk();
     } else {
         beepMasterCardError();
     }
+    digitalWrite(LED, LOW);
+}
+
+//--------------------------------------------------------------------
+// PHONE
+
+enum class PhoneStatus : uint8_t {
+    OK,
+    LINK_ERROR,
+    REFUSED
+};
+
+struct PhoneLink {
+    IsoDep isoDep;
+    uint8_t apdu[IsoDep::MAX_APDU_SIZE];
+    uint8_t response[24];
+    uint8_t responseSize;
+
+    PhoneLink() : isoDep(rfid.getReader()) {}
+
+    uint8_t *data() { return apdu + 5; }
+
+    // Sends the APDU with a status check. The status isn't included in the response
+    PhoneStatus transmit(uint8_t apduSize) {
+        Watchdog.reset();
+        responseSize = sizeof(response);
+        if(isoDep.exchange(apdu, apduSize, response, &responseSize) != IsoDep::OK || responseSize < 2) {
+            return PhoneStatus::LINK_ERROR;
+        }
+        responseSize -= 2;
+        if(response[responseSize] != 0x90 || response[responseSize + 1] != 0x00) {
+            return PhoneStatus::REFUSED;
+        }
+        return PhoneStatus::OK;
+    }
+
+    // Opens our application on the phone. It uses a separate buffer to keep data prepared for sending
+    bool open() {
+        if(isoDep.activate() != IsoDep::OK) {
+            return false;
+        }
+        const uint8_t idSize = sizeof(PHONE_APP_ID);
+        uint8_t select[5 + idSize + 1] = {0x00, 0xA4, 0x04, 0x00, idSize};
+        memcpy_P(select + 5, PHONE_APP_ID, idSize);
+        Watchdog.reset();
+        responseSize = sizeof(response);
+        return isoDep.exchange(select, sizeof(select), response, &responseSize) == IsoDep::OK
+            && responseSize == 3
+            && response[0] == PHONE_PROTO_VERSION
+            && response[1] == 0x90;
+    }
+
+    bool reconnect() {
+        for(uint8_t i = 0; i < 5; ++i) {
+            Watchdog.reset();
+            rfid.end();
+            delay(50);
+            rfid.begin(config.antennaGain);
+            if(rfid.isIsoDepDetected() && open()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Sends the command with data prepared in data(). Reconnects if the link is lost
+    PhoneStatus send(uint8_t ins, uint8_t p1, uint8_t p2, uint8_t dataSize) {
+        apdu[0] = PHONE_CLA;
+        apdu[1] = ins;
+        apdu[2] = p1;
+        apdu[3] = p2;
+        apdu[4] = dataSize;
+        PhoneStatus status = transmit(5 + dataSize);
+        for(uint8_t i = 0; i < 2 && status == PhoneStatus::LINK_ERROR; ++i) {
+            if(!reconnect()) {
+                break;
+            }
+            status = transmit(5 + dataSize);
+        }
+        return status;
+    }
+};
+
+// Factory data of the microcontroller. It lets the phone tell one station from another
+uint32_t getStationId() {
+    uint32_t hash = 2166136261UL;
+    for(uint8_t i = 0x0E; i <= 0x17; ++i) {
+        hash = (hash ^ boot_signature_byte_get(i))*16777619UL;
+    }
+    return hash;
+}
+
+uint8_t getBatteryByte(bool *rfidRestarted) {
+#if defined(ADC_IN) && defined(ADC_ENABLE)
+    // Disable RFID to prevent bad impact on measurements
+    rfid.end();
+    *rfidRestarted = true;
+    return batteryVoltageToByte(measureBatteryVoltage(true));
+#else
+    return checkBattery(false);
+#endif
+}
+
+#ifdef USE_I2C_EEPROM
+// Sends log records from new to old. The phone can ask to continue from an address after losing the link
+bool sendLogToPhone(PhoneLink *phone, uint16_t address) {
+    digitalWrite(LED, HIGH);
+    bool result = true;
+    bool finished = false;
+    uint16_t recordsLeft = MAX_LOG_RECORDS;
+    while(result && !finished) {
+        uint8_t *data = phone->data();
+        uint8_t n = 0;
+
+        Watchdog.reset();
+        pinMode(I2C_EEPROM_VCC, OUTPUT);
+        digitalWrite(I2C_EEPROM_VCC, HIGH);
+        delay(1);
+        while(n < PHONE_LOG_RECORDS_IN_APDU) {
+            if(recordsLeft == 0) {
+                finished = true;
+                break;
+            }
+            --recordsLeft;
+            if(recordsLeft % 64 == 0) {
+                Watchdog.reset();
+            }
+            if(address == 0) {
+                address = I2C_EEPROM_MEMORY_SIZE;
+            }
+            address -= LOG_RECORD_SIZE;
+            uint16_t cardNum = 0;
+            uint32_t timestamp = 0;
+            if(!i2cEepromReadRecord(address, &cardNum, &timestamp)) {
+                result = false;
+                break;
+            }
+            if(cardNum == 0) {
+                finished = true;
+                break;
+            }
+            if(cardNum == 0xffff && timestamp == 0xffffffff) {
+                // No punch
+                continue;
+            }
+            data[0] = cardNum >> 8;
+            data[1] = cardNum & 0xff;
+            uint32ToByteArray(timestamp, data + 2);
+            data += PHONE_LOG_RECORD_SIZE;
+            ++n;
+        }
+        digitalWrite(I2C_EEPROM_VCC, LOW);
+
+        if(n > 0) {
+            result &= phone->send(PHONE_INS_LOG, address >> 8, address & 0xff, n*PHONE_LOG_RECORD_SIZE) == PhoneStatus::OK;
+        }
+    }
+    digitalWrite(LED, LOW);
+    return result;
+}
+#endif
+
+void processPhone() {
+    PhoneLink phone;
+
+    // It may be a phone without our application or a bank card
+    if(!phone.open()) {
+        return;
+    }
+
+    uint8_t *data = phone.data();
+    data[0] = HW_VERS;
+    data[1] = FW_MAJOR_VERS;
+    data[2] = FW_MINOR_VERS;
+    data[3] = config.stationNumber;
+    uint32ToByteArray(getStationId(), data + 4);
+    if(phone.send(PHONE_INS_GET_COMMAND, 0, 0, 8) != PhoneStatus::OK) {
+        return;
+    }
+    // Response is the command ID and 4 pages of a master card
+    if(phone.responseSize != 17 || phone.response[3] != MASTER_CARD_SIGN) {
+        // Nothing to do
+        phone.isoDep.deselect();
+        return;
+    }
+    const uint8_t commandId = phone.response[0];
+    byte command[16];
+    memcpy(command, phone.response + 1, sizeof(command));
+    const uint8_t type = command[1];
+
+    uint8_t status = PHONE_OK;
+    uint8_t batteryByte = 0;
+    bool reconnectNeeded = false;
+
+    if(memcmp(config.password, command + 4, sizeof(config.password)) != 0) {
+        status = PHONE_ERROR_PWD;
+    } else {
+        switch(type) {
+            case MASTER_CARD_SET_TIME:
+                // The time comes in some milliseconds
+                Watchdog.reset();
+                delay(command[15]*5);
+                // Note: time is UTC
+                setTime(command[9] + 2000, command[8], command[10], command[12], command[13], command[14]);
+                break;
+            case MASTER_CARD_SET_NUMBER:
+                if(command[8] == 0) {
+                    status = PHONE_ERROR_PARAM;
+                } else if(config.stationNumber != command[8]) {
+                    setStationNum(command[8]);
+                    storeConfig();
+                }
+                break;
+            case MASTER_CARD_SLEEP:
+                setMode(MODE_SLEEP);
+                setWakeupTime(command[9] + 2000, command[8], command[10], command[12], command[13], command[14]);
+                break;
+            case MASTER_CARD_READ_BACKUP:
+#ifdef USE_I2C_EEPROM
+                if(!sendLogToPhone(&phone, command[8] ? ((uint16_t)command[9] << 8) | command[10] : logNextRecordAddress)) {
+                    // The phone will ask to continue on the next connection
+                    beepMasterCardError();
+                    return;
+                }
+#else
+                status = PHONE_ERROR_NO_LOG;
+#endif
+                break;
+            case MASTER_CARD_CONFIG:
+                setNewConfig((Configuration*)&command[8]);
+                break;
+            case MASTER_CARD_PASSWORD:
+                memcpy(config.password, command + 8, sizeof(config.password));
+                storeConfig();
+                break;
+            case MASTER_CARD_STATE:
+                digitalWrite(LED, HIGH);
+                batteryByte = getBatteryByte(&reconnectNeeded);
+                break;
+            case MASTER_CARD_AUTH_PASSWORD:
+                memcpy(ntagAuthPassword, command + 8, sizeof(ntagAuthPassword));
+                rfid.setAuthPassword(ntagAuthPassword);
+                storeAuthPassword();
+                break;
+            default:
+                status = PHONE_ERROR_UNKNOWN_COMMAND;
+                break;
+        }
+    }
+
+    // Report the same data as in a State master card
+    if(!DS3231_get(&t) && status == PHONE_OK && type == MASTER_CARD_SET_TIME) {
+        status = PHONE_ERROR_RTC;
+    }
+    uint8_t dataSize = 0;
+    if(status == PHONE_OK) {
+        memset(data, 0, 20);
+        data[0] = HW_VERS;
+        data[1] = FW_MAJOR_VERS;
+        data[2] = FW_MINOR_VERS;
+        memcpy(data + 4, &config, 3);  // without password
+        data[8] = batteryByte;
+        data[9] = mode;
+        uint32ToByteArray(t.unixtime, data + 12);
+        uint32ToByteArray(alarmTimestamp, data + 16);
+        dataSize = 20;
+    }
+    if(!reconnectNeeded || phone.reconnect()) {
+        if(phone.send(PHONE_INS_RESULT, commandId, status, dataSize) == PhoneStatus::OK) {
+            phone.isoDep.deselect();
+        }
+    }
+    digitalWrite(LED, LOW);
+    // Don't disturb the phone while beeping
+    rfid.end();
+
+    if(status == PHONE_ERROR_PWD) {
+        beepPassError();
+        return;
+    }
+    if(status != PHONE_OK) {
+        beepMasterCardError();
+        return;
+    }
+    switch(type) {
+        case MASTER_CARD_SET_TIME:
+            beepMasterCardTimeOk();
+            break;
+        case MASTER_CARD_SLEEP:
+            beepMasterCardSleepOk();
+            break;
+        default:
+            beepMasterCardOk();
+            break;
+    }
+    // Don't change mode for the same commands as for master cards
+    if(type != MASTER_CARD_STATE && type != MASTER_CARD_SLEEP) {
+        setModeIfAllowed(MODE_ACTIVE);
+    }
 }
 
 void processParticipantCard(uint16_t cardNum) {
-    if(!cardNum) {
+    if(cardNum == 0) {
         return;
     }
 
     uint8_t lastNum = 0;
     uint8_t newPage = 0;
     uint8_t maxPage = rfid.getCardMaxPage();
+    bool fastPunch = false;
 
-    // Find the empty page to write new mark
-    if(config.fastMark) {
-        byte pageData[4] = {0,0,0,0};
-        if(rfid.cardPageRead(CARD_PAGE_LAST_RECORD_INFO, pageData)) {
-            lastNum = pageData[0];
-            newPage = pageData[1] + 1;
-
-            if(newPage < CARD_PAGE_START || newPage > maxPage) {
-                newPage = CARD_PAGE_START;
+    // Find the empty page to write new punch
+    byte pageData[4] = {0,0,0,0};
+    if(rfid.cardPageRead(CARD_PAGE_LAST_RECORD_INFO, pageData)) {
+        fastPunch = (pageData[3] == FAST_PUNCH_SIGN);
+    } else {
+        DEBUG_PRINTLN(F("Page6 read failed"));
+        return;
+    }
+    if(fastPunch) {
+        activeModePollPeriod = 100;
+        lastNum = pageData[0];
+        newPage = pageData[1] + 1;
+        if(newPage < CARD_PAGE_START || newPage > maxPage) {
+            newPage = CARD_PAGE_START;
+        }
+        if(rfid.cardPageRead(newPage, pageData)) {
+            if (!pageIsEmpty(pageData)) {
+                findNewPage(&rfid, &newPage, &lastNum);
             }
+        } else {
+            return;
         }
     } else {
         findNewPage(&rfid, &newPage, &lastNum);
@@ -1260,52 +1748,44 @@ void processParticipantCard(uint16_t cardNum) {
     }
 
     if(lastNum != config.stationNumber) {
-        // Check Start/Finish marks on a card
-        if(config.checkStartFinish) {
-            if(newPage == CARD_PAGE_START) {
-                if(config.stationNumber != START_STATION_NUM) {
-                    return;
-                }
-            } else {
-                if(config.stationNumber == START_STATION_NUM) {
-                    return;
-                }
-            }
-            if(lastNum == FINISH_STATION_NUM) {
-                return;
-            }
+        if(config.checkNoPunchesBeforeStart
+                && config.stationNumber == START_STATION_NUM
+                && newPage > CARD_PAGE_START) {
+            return;
         }
 
         if(config.checkCardInitTime && !checkCardInitTime()) {
             return;
         }
 
-        if(writeMarkToParticipantCard(newPage)) {
-            writeMarkToLog(cardNum);
-            beepCardMarkWritten();
+        if(writePunchToParticipantCard(newPage, fastPunch)) {
+#ifdef USE_I2C_EEPROM
+            i2cEepromWritePunch(cardNum);
+#endif
+            beepCardPunchWritten();
         }
     } else {
-        beepCardMarkAlreadyWritten();
+        beepCardPunchAlreadyWritten();
     }
 }
 
-bool writeMarkToParticipantCard(uint8_t newPage) {
+bool writePunchToParticipantCard(uint8_t newPage, bool fastPunch) {
     byte pageData[4] = {0,0,0,0};
     
     DS3231_get(&t);
 
     pageData[0] = config.stationNumber;
-    pageData[1] = (t.unixtime & 0x00FF0000)>>16;
-    pageData[2] = (t.unixtime & 0x0000FF00)>>8;
-    pageData[3] = (t.unixtime & 0x000000FF);
+    pageData[1] = (t.unixtime >> 16) & 0xFF;
+    pageData[2] = (t.unixtime >> 8) & 0xFF;
+    pageData[3] = t.unixtime & 0xFF;
             
-    bool result = rfid.cardPageWrite(newPage, pageData);
+    bool result = rfid.cardPageWrite(newPage, pageData, 4, false);
 
-    if(config.fastMark && result) {
+    if(fastPunch && result) {
         pageData[0] = config.stationNumber;
         pageData[1] = newPage;
         pageData[2] = 0;
-        pageData[3] = 0;
+        pageData[3] = FAST_PUNCH_SIGN;
         result &= rfid.cardPageWrite(CARD_PAGE_LAST_RECORD_INFO, pageData);
     }
 
@@ -1318,32 +1798,53 @@ void clearParticipantCard() {
 
     digitalWrite(LED, HIGH);
     // Clear card from last page
-    for(uint8_t page = maxPage; page >= CARD_PAGE_INIT_TIME; --page) {
+    uint8_t c = 0;
+    for(uint8_t page = maxPage - 3; page > CARD_PAGE_INIT_TIME; page -= 4) {
         Watchdog.reset();
 
-        if(page % 10 == 0) {
+        if(c % 10 == 0) {
             digitalWrite(LED, HIGH);
-        } else if(page % 5 == 0) {
+        } else if(c % 5 == 0) {
             digitalWrite(LED, LOW);
         }
-        
-        if(!rfid.cardPageErase(page)) {
+        ++c;
+        if(!rfid.cardErase4Pages(page)) {
+            DEBUG_PRINTLN(F("Failed to erase pages"));
             result = false;
             break;
+        }
+    }
+
+    uint8_t tail = (maxPage - CARD_PAGE_INIT_TIME)%4;
+    // Erase the tail if necessary
+    if (result && tail > 0) {
+        Watchdog.reset();
+
+        // Erase the remaining pages individually
+        for (uint8_t i = tail; i > 0; --i) {
+            uint8_t pageToErase = CARD_PAGE_INIT_TIME + i;
+
+            // Attempt to erase a single page
+            if (!rfid.cardPageErase(pageToErase)) {
+                result = false;
+                break;
+            }
         }
     }
     digitalWrite(LED, LOW);
 
     if(result) {
         DS3231_get(&t);
-        
-        byte pageData[4];
-        pageData[0] = t.unixtime >> 24;
-        pageData[1] = t.unixtime >> 16;
-        pageData[2] = t.unixtime >> 8;
-        pageData[3] = t.unixtime & 0xFF;
+        result &= rfid.cardPageWrite(CARD_PAGE_INIT_TIME, t.unixtime);
 
-        result &= rfid.cardPageWrite(CARD_PAGE_INIT_TIME, pageData);
+        if(config.enableFastPunchForCard) {
+            byte pageData[4];
+            pageData[0] = config.stationNumber;
+            pageData[1] = 0;
+            pageData[2] = 0;
+            pageData[3] = FAST_PUNCH_SIGN;
+            result &= rfid.cardPageWrite(CARD_PAGE_LAST_RECORD_INFO, pageData);
+        }
     }
 
     if(result) {
@@ -1362,7 +1863,7 @@ void checkParticipantCard() {
         return;
     }
 
-    // It shouldn't be marks on a card
+    // It shouldn't be punches on a card
     uint8_t newPage = 0;
     uint8_t lastNum = 0;
     findNewPage(&rfid, &newPage, &lastNum);
@@ -1373,7 +1874,9 @@ void checkParticipantCard() {
         return;
     }
 
-    writeMarkToLog(cardNum);
+#ifdef USE_I2C_EEPROM
+    i2cEepromWritePunch(cardNum);
+#endif
 
     beepCardCheckOk();
 }
@@ -1387,15 +1890,10 @@ bool checkCardInitTime() {
 
     uint32_t cardTime = byteArrayToUint32(pageData);
 
-    if(cardTime < 1577826000) { // 01-01-2020
+    DS3231_get(&t);
+    if(t.unixtime > cardTime &&
+            t.unixtime - cardTime > CARD_EXPIRE_TIME) {
         return false;
-    }
-
-    if(config.checkCardInitTime) {
-        DS3231_get(&t);
-        if(t.unixtime - cardTime > CARD_EXPIRE_TIME) {
-            return false;
-        }
     }
 
     return true;
@@ -1427,21 +1925,16 @@ void processSerial() {
         return;
     }
     
-    // Now we don't check password at serial
-    //if(data[0] != config.password[0] ||
-    //   data[1] != config.password[1] ||
-    //   data[2] != config.password[2] ) {
-    //    serialRespStatus(SERIAL_ERROR_PWD);
-    //    return;
-    //}
-
     if(data) {
         switch(cmdCode) {
             case SERIAL_FUNC_READ_INFO:
-                serialFuncReadInfo(data, dataSize);
+                serialFuncReadInfo(dataSize);
                 break;
             case SERIAL_FUNC_WRITE_SETTINGS:
                 serialFuncWriteSettings(data, dataSize);
+                break;
+            case SERIAL_FUNC_ERASE_LOG:
+                serialFuncEraseLog();
                 break;
             default:
                 serialRespStatus(SERIAL_ERROR_UNKNOWN_FUNC);
@@ -1454,7 +1947,7 @@ void processSerial() {
     }
 }
 
-void serialFuncReadInfo(byte *data, byte dataSize) {
+void serialFuncReadInfo(byte dataSize) {
     if(dataSize < 3) {
         serialRespStatus(SERIAL_ERROR_SIZE);
         return;
@@ -1467,35 +1960,18 @@ void serialFuncReadInfo(byte *data, byte dataSize) {
     serialProto.add((uint8_t*)&config, sizeof(Configuration));
 
 #if defined(ADC_IN) && defined(ADC_ENABLE)
-    serialProto.add(batteryVoltageToByte(measureBatteryVoltage()));
+    serialProto.add(batteryVoltageToByte(measureBatteryVoltage(true)));
 #else
-    serialProto.add(checkBattery());
+    serialProto.add(checkBattery(false));
 #endif
     serialProto.add(mode);
  
-    // Get actual date and time
-    DS3231_get(&t);
-
     // Write current time
-    serialProto.add(t.unixtime >> 24);
-    serialProto.add(t.unixtime >> 16);
-    serialProto.add(t.unixtime >> 8);
-    serialProto.add(t.unixtime & 0xFF);
+    DS3231_get(&t);
+    serialProto.addUint32(t.unixtime);
 
     // Write wake-up time
-    t.sec = bcdtodec(DS3231_get_addr(0x07));
-    t.min = bcdtodec(DS3231_get_addr(0x08));
-    t.hour = bcdtodec(DS3231_get_addr(0x09));
-    t.mday = bcdtodec(DS3231_get_addr(0x0A));
-    t.mon = alarmMonth;
-    t.year = alarmYear;
-    t.unixtime = get_unixtime(t);
-
-    // Write current time
-    serialProto.add(t.unixtime >> 24);
-    serialProto.add(t.unixtime >> 16);
-    serialProto.add(t.unixtime >> 8);
-    serialProto.add(t.unixtime & 0xFF);
+    serialProto.addUint32(alarmTimestamp);
 
     serialProto.send();
 
@@ -1513,8 +1989,16 @@ void serialFuncWriteSettings(byte *data, byte dataSize) {
     setTime(data[9] + 2000, data[10], data[11], data[12], data[13], data[14]);
     setWakeupTime(data[15] + 2000, data[16], data[17], data[18], data[19], data[20]);
 
-    mode = data[21];
+    setMode(data[21]);
 
+    serialRespStatus(SERIAL_OK);
+}
+
+void serialFuncEraseLog() {
+#ifdef USE_I2C_EEPROM
+    i2cEepromErase();
+#endif
+    logNextRecordAddress = 0;
     serialRespStatus(SERIAL_OK);
 }
 
@@ -1528,5 +2012,13 @@ void serialRespStatus(uint8_t code) {
     } else {
         beepSerialOk();
     }
+}
+
+void storeConfig() {
+    writeConfig((uint8_t*)&config, sizeof(Configuration), EEPROM_CONFIG_ADDR);
+}
+
+void storeAuthPassword() {
+    writeConfig(ntagAuthPassword, sizeof(uint32_t), EEPROM_AUTH_PASSWORD_ADDR);
 }
 

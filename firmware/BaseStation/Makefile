@@ -14,9 +14,11 @@ BOARDS_TXT          = ../boards.txt
 
 BOOTLOADER_PARENT   = ..
 BOOTLOADER_PATH     = Optiboot
-BOOTLOADER_FILE     = optiboot8_38400_sportiduino_led.hex
+#BOOTLOADER_FILE     = optiboot8_38400_sportiduino_led.hex
+BOOTLOADER_FILE     = optiboot8_19200_sportiduino_led.hex
 ISP_PROG = stk500v1
 AVRDUDE_ISP_BAUDRATE = 19200
+AVRDUDE_ARD_BAUDRATE = 19200
 
 ifdef port
 	MONITOR_PORT = $(port)
@@ -25,6 +27,10 @@ endif
 
 ifdef debug
 	CXXFLAGS += -DDEBUG
+endif
+
+ifdef burenko
+	CXXFLAGS += -DV_BURENKO_STATION
 endif
 
 ifdef buzzfreq
@@ -43,6 +49,11 @@ ifdef check_battery
 	CXXFLAGS += -DCHECK_BATTERY_IN_SLEEP
 endif
 
+ifdef silent
+	CXXFLAGS += -DSILENT_BEEP
+endif
+
 $(info CXXFLAGS = $(CXXFLAGS))
 
 include $(ARDMK_DIR)/Arduino.mk
+

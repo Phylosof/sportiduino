@@ -24,8 +24,16 @@ ifdef port
 	ISP_PORT = $(port)
 endif
 
+ifdef debug
+	CXXFLAGS += -DDEBUG
+endif
+
 ifdef buzzfreq
 	CXXFLAGS += -DBUZZER_FREQUENCY=$(buzzfreq)
+endif
+
+ifdef silent
+	CXXFLAGS += -DSILENT_BEEP
 endif
 
 $(info CXXFLAGS = $(CXXFLAGS))
